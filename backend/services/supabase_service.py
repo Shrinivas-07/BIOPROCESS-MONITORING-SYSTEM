@@ -1,8 +1,9 @@
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import requests
 from backend.config import Config
 from backend.services.simulator import BioprocessSimulator
+from backend.services.growth_engine import GrowthEngine
 
 class SupabaseService:
     def __init__(self):
@@ -17,6 +18,7 @@ class SupabaseService:
         self._batches = {}
         self._batch_readings = {} # batch_id -> list of readings
         self._active_batch_id = None
+        self._sim_override_active = False
 
         self._seed_in_memory_batches()
 
@@ -148,8 +150,7 @@ class SupabaseService:
                 res = requests.get(endpoint, headers=self._get_headers(), timeout=5)
                 if res.status_code == 200:
                     data = res.json()
-                    if data:
-                        return data[0], "supabase"
+                    return (data[0] if data else None), "supabase"
             except Exception as e:
                 print(f"[SupabaseService] Error fetching active batch: {e}")
 
@@ -162,15 +163,26 @@ class SupabaseService:
 
     def create_batch(self, batch_name, scientist_name, organism=None, broth_type=None, notes=None):
         """
-        Marks any currently active batch as completed and creates a fresh new reaction batch.
+        Marks all currently active batches as completed and creates a fresh reaction batch.
         """
-        now_iso = datetime.utcnow().isoformat() + "Z"
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         organism = organism or "Saccharomyces cerevisiae"
         broth_type = broth_type or "YPD Nutrient Broth"
         notes = notes or ""
 
-        # 1. First, stop existing active batch if any
+        # 1. Close existing active batch cleanly (and ensure any stray active Supabase rows are closed)
         self.stop_active_batch(reason="auto_closed_new_batch")
+        if self.is_configured:
+            try:
+                close_endpoint = f"{self.url}/rest/v1/{self.batches_table}?status=eq.active"
+                requests.patch(
+                    close_endpoint,
+                    headers=self._get_headers(),
+                    json={"status": "completed", "stopped_at": now_iso},
+                    timeout=5
+                )
+            except Exception as e:
+                print(f"[SupabaseService] Cleanup active batches error: {e}")
 
         new_batch_id = str(uuid.uuid4())
         batch_payload = {
@@ -199,31 +211,32 @@ class SupabaseService:
             except Exception as e:
                 print(f"[SupabaseService] Create batch Supabase error: {e}")
 
-        # Always track in local storage
+        # Always track in local storage & clear simulation override for new real run
         self._batches[new_batch_id] = batch_payload
         self._batch_readings[new_batch_id] = []
         self._active_batch_id = new_batch_id
+        self._sim_override_active = False
 
         return batch_payload
 
     def stop_active_batch(self, harvest_recommended_at=None, reason="harvested"):
         """
-        Stops the currently active batch, logs the stop time and calculates harvest delay.
+        Stops the currently active batch, logs stop time in UTC, and computes accurate harvest adherence.
         """
         active_batch, _ = self.get_active_batch()
         if not active_batch:
             return None
 
         batch_id = active_batch.get("id")
-        now_dt = datetime.utcnow()
-        now_iso = now_dt.isoformat() + "Z"
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-        # Calculate harvest delay adherence
+        # Calculate harvest delay adherence using proper UTC conversion
         delay_minutes = 0.0
         if harvest_recommended_at:
             try:
-                reco_dt = datetime.fromisoformat(harvest_recommended_at.replace("Z", "+00:00"))
-                delay_minutes = max(0.0, round((now_dt - reco_dt.replace(tzinfo=None)).total_seconds() / 60.0, 1))
+                reco_dt = GrowthEngine.parse_iso(harvest_recommended_at)
+                delay_minutes = max(0.0, round((now_dt - reco_dt).total_seconds() / 60.0, 1))
             except Exception:
                 delay_minutes = 0.0
 
@@ -303,17 +316,16 @@ class SupabaseService:
     # -------------------------------------------------------------
     # TELEMETRY READINGS
     # -------------------------------------------------------------
-    def get_recent_readings(self, limit=100, batch_id=None):
+    def get_recent_readings(self, limit=1000, batch_id=None):
         """
         Returns readings chronologically (oldest -> newest).
         If batch_id is passed, filters strictly for that reaction.
         """
-        # Determine target batch
         target_batch_id = batch_id
         if not target_batch_id and self._active_batch_id:
             target_batch_id = self._active_batch_id
 
-        if self.is_configured:
+        if self.is_configured and not self._sim_override_active:
             if target_batch_id:
                 endpoint = f"{self.url}/rest/v1/{self.table}?batch_id=eq.{target_batch_id}&order=created_at.desc&limit={limit}"
             else:
@@ -323,17 +335,15 @@ class SupabaseService:
                 res = requests.get(endpoint, headers=self._get_headers(), timeout=5)
                 if res.status_code == 200:
                     data = res.json()
-                    if data:
-                        return list(reversed(data)), "supabase"
+                    return list(reversed(data)), "supabase"
             except Exception as e:
                 print(f"[SupabaseService] Query readings error: {e}")
 
-        # Local fallback
+        # Local simulation fallback
         if target_batch_id and target_batch_id in self._batch_readings:
             buf = self._batch_readings[target_batch_id]
             return buf[-limit:], "local_simulation"
 
-        # Global buffer fallback
         if self._active_batch_id and self._active_batch_id in self._batch_readings:
             return self._batch_readings[self._active_batch_id][-limit:], "local_simulation"
 
@@ -350,7 +360,7 @@ class SupabaseService:
         Inserts reading into Supabase and updates local batch buffer.
         Automatically tags reading with the current active batch_id!
         """
-        # Attach active batch_id
+        self._sim_override_active = False
         active_batch, _ = self.get_active_batch()
         if active_batch and "id" in active_batch:
             reading_data["batch_id"] = active_batch["id"]
@@ -380,7 +390,10 @@ class SupabaseService:
 
     def reset_with_simulation(self, target_phase="stationary"):
         """Resets active batch with synthetic telemetry up to target_phase."""
-        if not self._active_batch_id:
+        active_b, _ = self.get_active_batch()
+        if active_b and active_b.get("id"):
+            self._active_batch_id = active_b["id"]
+        elif not self._active_batch_id:
             self.create_batch("Demo Interactive Bioprocess", "Lab Evaluator", notes="Simulated demo batch")
 
         sim_data = BioprocessSimulator.generate_batch_history(hours=8.0, step_minutes=15, target_phase=target_phase)
@@ -388,15 +401,23 @@ class SupabaseService:
             r["batch_id"] = self._active_batch_id
 
         self._batch_readings[self._active_batch_id] = sim_data
+        self._sim_override_active = True
         return len(sim_data)
 
     def advance_live_simulation(self):
         """Simulates next step for active batch."""
-        if not self._active_batch_id:
+        active_b, _ = self.get_active_batch()
+        if active_b and active_b.get("id"):
+            self._active_batch_id = active_b["id"]
+        elif not self._active_batch_id:
             self.create_batch("Live Microbial Incubation", "Automated Runner")
 
-        cur_readings = self._batch_readings.get(self._active_batch_id, [])
+        cur_readings, _ = self.get_recent_readings(limit=100, batch_id=self._active_batch_id)
         last = cur_readings[-1] if cur_readings else None
         next_reading = BioprocessSimulator.generate_next_live_reading(last)
-        self.insert_reading(next_reading)
+        if not self._sim_override_active:
+            self.insert_reading(next_reading)
+        else:
+            next_reading["batch_id"] = self._active_batch_id
+            self._batch_readings.setdefault(self._active_batch_id, []).append(next_reading)
         return next_reading

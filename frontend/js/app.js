@@ -1,94 +1,269 @@
 /**
  * Bioprocess Research Studio UI Controller
- * Manages Batch Lifecycle, Real-Time Ingestion, Stop/Harvest, and Historical Replay
+ * Manages Batch Lifecycle, Live 1s Runtime Clock, Stop Confirmation Modal,
+ * Historical Replay, Backend Connection Bar, and Notification Toasts.
  */
 
 let refreshIntervalMs = 4000;
 let refreshTimer = null;
+let runtimeClockTimer = null;
 let isRefreshing = false;
 
 // State management
 let currentActiveBatch = null;
+let lastPredictionSnapshot = null;
 let viewingHistoricalBatchId = null;
 let lastHarvestRecommendedAt = null;
 let cachedBatchesList = [];
 
+// -------------------------------------------------------------
+// TIME & DURATION UTILITIES (UTC-SAFE)
+// -------------------------------------------------------------
+function parseUtcMs(ts) {
+  if (!ts) return NaN;
+  const str = String(ts).trim();
+  const hasTz = /(Z|[+-]\d{2}:\d{2}|[+-]\d{4})$/i.test(str);
+  const normalized = hasTz ? str : `${str}Z`;
+  const ms = Date.parse(normalized);
+  return Number.isNaN(ms) ? Date.parse(str) : ms;
+}
+
+function formatClock12h(ts) {
+  const ms = typeof ts === 'number' ? ts : parseUtcMs(ts);
+  if (Number.isNaN(ms)) return '--';
+  return new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: true });
+}
+
+function formatClockWithSeconds(ts) {
+  const ms = typeof ts === 'number' ? ts : parseUtcMs(ts);
+  if (Number.isNaN(ms)) return '--';
+  return new Date(ms).toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: true
+  });
+}
+
+function formatShortDateTime(ts) {
+  const ms = typeof ts === 'number' ? ts : parseUtcMs(ts);
+  if (Number.isNaN(ms)) return '--';
+  const d = new Date(ms);
+  const datePart = d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  const timePart = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: true });
+  return `${datePart}, ${timePart}`;
+}
+
+function formatDurationFromSeconds(totalSeconds) {
+  const secs = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  if (secs < 60) return `${secs}s`;
+  const totalMins = Math.floor(secs / 60);
+  const remSecs = secs % 60;
+  if (totalMins < 60) {
+    return totalMins < 10 && remSecs > 0 ? `${totalMins}m ${remSecs}s` : `${totalMins}m`;
+  }
+  const hrs = Math.floor(totalMins / 60);
+  const remMins = totalMins % 60;
+  return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
+}
+
+function computeBatchElapsedSeconds(batch, metrics = null) {
+  if (batch && batch.started_at) {
+    const startMs = parseUtcMs(batch.started_at);
+    if (!Number.isNaN(startMs)) {
+      let endMs = Date.now();
+      if (batch.status === 'completed' && batch.stopped_at) {
+        const stopMs = parseUtcMs(batch.stopped_at);
+        if (!Number.isNaN(stopMs)) endMs = stopMs;
+      } else if (batch.status !== 'active' && metrics?.batch_duration_seconds !== undefined) {
+        return Math.max(0, Number(metrics.batch_duration_seconds) || 0);
+      }
+      return Math.max(0, Math.floor((endMs - startMs) / 1000));
+    }
+  }
+  if (metrics?.batch_duration_seconds !== undefined && metrics?.batch_duration_seconds !== null) {
+    return Math.max(0, Number(metrics.batch_duration_seconds) || 0);
+  }
+  if (metrics?.batch_duration_hours !== undefined && metrics?.batch_duration_hours !== null) {
+    return Math.max(0, Math.round(Number(metrics.batch_duration_hours) * 3600));
+  }
+  return 0;
+}
+
+function escapeHtml(text) {
+  if (text === null || text === undefined) return '';
+  return String(text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// -------------------------------------------------------------
+// NON-BLOCKING TOAST NOTIFICATIONS
+// -------------------------------------------------------------
+function showToast(message, type = 'info') {
+  const container = document.getElementById('toastContainer');
+  if (!container) return;
+
+  const palette = {
+    success: 'border-emerald-500/50 bg-[#081512]/95 text-emerald-200',
+    warning: 'border-amber-500/50 bg-[#181308]/95 text-amber-200',
+    danger: 'border-rose-500/50 bg-[#1a0a10]/95 text-rose-200',
+    info: 'border-cyan-500/50 bg-[#08131a]/95 text-cyan-200'
+  };
+
+  const icons = {
+    success: '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>',
+    warning: '<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+    danger: '<circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/>',
+    info: '<circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>'
+  };
+
+  const toast = document.createElement('div');
+  toast.className = `pointer-events-auto toast-enter glow-panel px-4 py-3 text-xs border shadow-xl flex items-start space-x-2.5 ${palette[type] || palette.info}`;
+  toast.innerHTML = `
+    <svg class="w-4 h-4 shrink-0 mt-0.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      ${icons[type] || icons.info}
+    </svg>
+    <span class="leading-relaxed font-medium">${escapeHtml(message)}</span>
+  `;
+
+  container.appendChild(toast);
+  setTimeout(() => {
+    toast.style.opacity = '0';
+    toast.style.transform = 'translateY(8px)';
+    toast.style.transition = 'opacity 0.25s ease, transform 0.25s ease';
+    setTimeout(() => toast.remove(), 260);
+  }, 4200);
+}
+
+// -------------------------------------------------------------
+// INITIALIZATION
+// -------------------------------------------------------------
 document.addEventListener('DOMContentLoaded', async () => {
-  // Initialize charts
   ChartsManager.initCharts();
-
-  // Initial load
-  await refreshDashboard();
-
-  // Start polling
-  startAutoRefresh();
-
-  // Setup event listeners
+  syncSavedBackendInputs();
   setupEventListeners();
+  await refreshDashboard();
+  startAutoRefresh();
+  startRuntimeClock();
 });
 
+function syncSavedBackendInputs() {
+  const savedUrl = Api.getBackendUrl();
+  const quickInput = document.getElementById('quickBackendUrlInput');
+  const modalInput = document.getElementById('backendApiUrlInput');
+  if (quickInput && savedUrl) quickInput.value = savedUrl;
+  if (modalInput && savedUrl) modalInput.value = savedUrl;
+}
+
 function setupEventListeners() {
-  // -------------------------------------------------------------
-  // Manual & Auto-refresh
-  // -------------------------------------------------------------
+  // 1. Telemetry Auto-Refresh Selector
   const intervalSelect = document.getElementById('intervalSelect');
   if (intervalSelect) {
     intervalSelect.addEventListener('change', (e) => {
       const val = parseInt(e.target.value, 10);
       if (val === 0) {
         stopAutoRefresh();
+        showToast('Telemetry polling paused.', 'info');
       } else {
         refreshIntervalMs = val * 1000;
         startAutoRefresh();
+        showToast(`Polling rate set to every ${val}s.`, 'info');
       }
     });
   }
 
-  // Simulation Phase Presets
-  document.querySelectorAll('.phase-preset-btn').forEach(btn => {
+  // 2. Chart Timeframe Window Buttons (5m, 15m, 30m, 1h, 3h, 6h, Full Run)
+  const timelineContainer = document.getElementById('chartTimelineButtons');
+  if (timelineContainer) {
+    timelineContainer.querySelectorAll('.timeline-res-btn').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        timelineContainer.querySelectorAll('.timeline-res-btn').forEach((b) => b.classList.remove('active'));
+        e.currentTarget.classList.add('active');
+        const win = e.currentTarget.dataset.window || 'all';
+        ChartsManager.setWindow(win);
+      });
+    });
+  }
+
+  // 3. Backend Quick-Connect Banner (Visible only in offline preview)
+  const quickConnectBtn = document.getElementById('quickConnectBackendBtn');
+  const quickUrlInput = document.getElementById('quickBackendUrlInput');
+  const handleQuickConnect = async () => {
+    const val = quickUrlInput ? quickUrlInput.value.trim() : '';
+    Api.setBackendUrl(val);
+    syncSavedBackendInputs();
+    await refreshDashboard();
+    if (!Api.isOffline) {
+      showToast('Connected to live Flask backend.', 'success');
+    } else {
+      showToast('Backend server still unreachable at that URL.', 'warning');
+    }
+  };
+  if (quickConnectBtn) quickConnectBtn.addEventListener('click', handleQuickConnect);
+  if (quickUrlInput) {
+    quickUrlInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        handleQuickConnect();
+      }
+    });
+  }
+
+  // 4. Simulation Phase Presets
+  document.querySelectorAll('.phase-preset-btn').forEach((btn) => {
+    btn.dataset.originalLabel = btn.textContent.trim();
     btn.addEventListener('click', async (e) => {
-      const phase = e.currentTarget.dataset.phase;
-      btn.disabled = true;
-      btn.innerText = 'Setting...';
+      const target = e.currentTarget;
+      const phase = target.dataset.phase;
+      const orig = target.dataset.originalLabel || phase;
+
+      target.disabled = true;
+      target.textContent = 'Setting...';
+      viewingHistoricalBatchId = null;
+
       await Api.resetSimulation(phase);
       await refreshDashboard();
-      btn.disabled = false;
-      btn.innerText = phase.toUpperCase();
+
+      target.disabled = false;
+      target.textContent = orig;
+      showToast(`Bench simulator switched to ${orig} phase.`, 'info');
     });
   });
 
-  // Advance simulation tick
+  // 5. Advance Simulation Tick
   const tickBtn = document.getElementById('tickSimBtn');
   if (tickBtn) {
     tickBtn.addEventListener('click', async () => {
       tickBtn.disabled = true;
+      viewingHistoricalBatchId = null;
       await Api.tickSimulation();
       await refreshDashboard();
       tickBtn.disabled = false;
     });
   }
 
-  // -------------------------------------------------------------
-  // START REACTION MODAL
-  // -------------------------------------------------------------
+  // 6. Start Reaction Modal
   const startModal = document.getElementById('startBatchModal');
   const openStartBtn = document.getElementById('openStartBatchModalBtn');
   const closeStartBtn = document.getElementById('closeStartBatchModalBtn');
   const cancelStartBtn = document.getElementById('cancelStartBatchBtn');
   const startForm = document.getElementById('startBatchForm');
 
+  const closeStartModal = () => startModal?.classList.add('hidden');
+
   if (openStartBtn && startModal) {
     openStartBtn.addEventListener('click', () => {
-      document.getElementById('startBatchError').classList.add('hidden');
+      document.getElementById('startBatchError')?.classList.add('hidden');
       startModal.classList.remove('hidden');
+      document.getElementById('inputBatchName')?.focus();
     });
   }
-
-  const closeStartModal = () => {
-    if (startModal) startModal.classList.add('hidden');
-  };
-  if (closeStartBtn) closeStartBtn.addEventListener('click', closeStartModal);
-  if (cancelStartBtn) cancelStartBtn.addEventListener('click', closeStartModal);
+  closeStartBtn?.addEventListener('click', closeStartModal);
+  cancelStartBtn?.addEventListener('click', closeStartModal);
 
   if (startForm) {
     startForm.addEventListener('submit', async (e) => {
@@ -101,78 +276,96 @@ function setupEventListeners() {
       const errorDiv = document.getElementById('startBatchError');
 
       if (!batchName || !scientistName) {
-        errorDiv.innerText = 'Please provide both Reaction Name and Scientist Name.';
-        errorDiv.classList.remove('hidden');
+        if (errorDiv) {
+          errorDiv.textContent = 'Please provide both Reaction Name and Scientist Name.';
+          errorDiv.classList.remove('hidden');
+        }
         return;
       }
 
       const res = await Api.startBatch({
         batch_name: batchName,
         scientist_name: scientistName,
-        organism: organism,
+        organism,
         broth_type: brothType,
-        notes: notes
+        notes
       });
 
       if (res.success) {
         viewingHistoricalBatchId = null;
         lastHarvestRecommendedAt = null;
+        ChartsManager.clearCharts();
         closeStartModal();
         startForm.reset();
         await refreshDashboard();
-      } else {
-        errorDiv.innerText = res.error || 'Failed to start reaction.';
+        showToast(`Reaction "${batchName}" started cleanly at t = 0m.`, 'success');
+      } else if (errorDiv) {
+        errorDiv.textContent = res.error || 'Failed to start reaction.';
         errorDiv.classList.remove('hidden');
       }
     });
   }
 
-  // -------------------------------------------------------------
-  // STOP REACTION / HARVEST BUTTON
-  // -------------------------------------------------------------
+  // 7. Stop Reaction Custom Confirmation Modal
   const stopBtn = document.getElementById('stopBatchBtn');
+  const stopModal = document.getElementById('stopConfirmModal');
+  const stopNameSpan = document.getElementById('stopConfirmBatchName');
+  const closeStopBtn = document.getElementById('closeStopConfirmBtn');
+  const cancelStopBtn = document.getElementById('cancelStopConfirmBtn');
+  const confirmStopExecuteBtn = document.getElementById('confirmStopExecuteBtn');
+
+  const closeStopModal = () => stopModal?.classList.add('hidden');
+
   if (stopBtn) {
-    stopBtn.addEventListener('click', async () => {
+    stopBtn.addEventListener('click', () => {
       if (!currentActiveBatch) {
-        alert('No active reaction is currently running to stop.');
+        showToast('No active reaction is running to stop.', 'warning');
         return;
       }
+      if (stopNameSpan) stopNameSpan.textContent = currentActiveBatch.batch_name || 'Current Batch';
+      stopModal?.classList.remove('hidden');
+    });
+  }
 
-      const confirmStop = confirm(
-        `Are you sure you want to stop reaction "${currentActiveBatch.batch_name}"?\n` +
-        `This will permanently lock the data, record the harvest timing, and save it to the history archive.`
-      );
-      if (!confirmStop) return;
+  closeStopBtn?.addEventListener('click', closeStopModal);
+  cancelStopBtn?.addEventListener('click', closeStopModal);
 
-      stopBtn.disabled = true;
-      stopBtn.innerText = 'Stopping...';
+  if (confirmStopExecuteBtn) {
+    confirmStopExecuteBtn.addEventListener('click', async () => {
+      if (!currentActiveBatch) {
+        closeStopModal();
+        return;
+      }
+      confirmStopExecuteBtn.disabled = true;
+      confirmStopExecuteBtn.textContent = 'Saving...';
+
       const res = await Api.stopBatch({
         harvest_recommended_at: lastHarvestRecommendedAt,
         reason: 'harvested'
       });
-      stopBtn.disabled = false;
-      stopBtn.innerHTML = '<span>🛑</span><span>Stop Reaction</span>';
+
+      confirmStopExecuteBtn.disabled = false;
+      confirmStopExecuteBtn.textContent = 'Stop & Save';
+      closeStopModal();
 
       if (res.success) {
-        alert(
-          `✓ Reaction "${res.batch.batch_name}" completed!\n` +
-          `Stopped at: ${new Date(res.batch.stopped_at).toLocaleTimeString()}\n` +
-          `Adherence: ${res.batch.harvest_delay_minutes ? res.batch.harvest_delay_minutes + ' min delay' : 'Harvested on target'}.`
-        );
+        const delay = res.batch?.harvest_delay_minutes;
+        const adherenceMsg = delay && delay > 0 ? `+${delay}m post-peak` : 'Harvested on target';
+        showToast(`Batch "${res.batch?.batch_name || 'Reaction'}" archived (${adherenceMsg}).`, 'success');
         await refreshDashboard();
       } else {
-        alert(res.error || 'Error stopping batch.');
+        showToast(res.error || 'Failed to stop active batch.', 'danger');
       }
     });
   }
 
-  // -------------------------------------------------------------
-  // PAST BIOPROCESSES / HISTORY MODAL
-  // -------------------------------------------------------------
+  // 8. Past Bioprocesses Archive Modal
   const historyModal = document.getElementById('historyModal');
   const openHistoryBtn = document.getElementById('openHistoryModalBtn');
   const closeHistoryBtn = document.getElementById('closeHistoryModalBtn');
   const closeHistoryBtn2 = document.getElementById('closeHistoryModalBtn2');
+
+  const closeHistory = () => historyModal?.classList.add('hidden');
 
   if (openHistoryBtn && historyModal) {
     openHistoryBtn.addEventListener('click', async () => {
@@ -180,104 +373,88 @@ function setupEventListeners() {
       await loadPastBatchesList();
     });
   }
+  closeHistoryBtn?.addEventListener('click', closeHistory);
+  closeHistoryBtn2?.addEventListener('click', closeHistory);
 
-  const closeHistory = () => {
-    if (historyModal) historyModal.classList.add('hidden');
-  };
-  if (closeHistoryBtn) closeHistoryBtn.addEventListener('click', closeHistory);
-  if (closeHistoryBtn2) closeHistoryBtn2.addEventListener('click', closeHistory);
-
-  // Exit Historical Replay Mode
+  // Return from Historical Replay to Live Batch
   const exitReplayBtn = document.getElementById('exitReplayBtn');
   if (exitReplayBtn) {
     exitReplayBtn.addEventListener('click', async () => {
       viewingHistoricalBatchId = null;
-      document.getElementById('historicalArchiveNotice').classList.add('hidden');
+      document.getElementById('historicalArchiveNotice')?.classList.add('hidden');
       await refreshDashboard();
+      showToast('Returned to live reactor monitoring.', 'info');
     });
   }
 
-  // -------------------------------------------------------------
-  // SUPABASE & BACKEND SETTINGS MODAL
-  // -------------------------------------------------------------
+  // 9. Supabase & Backend Settings Modal
   const openModalBtn = document.getElementById('openSettingsBtn');
   const closeModalBtn = document.getElementById('closeModalBtn');
   const settingsModal = document.getElementById('settingsModal');
   const saveConfigBtn = document.getElementById('saveConfigBtn');
 
-  // Quick Backend Connector in top offline banner
-  const quickBackendInput = document.getElementById('quickBackendUrlInput');
-  const quickConnectBtn = document.getElementById('quickConnectBackendBtn');
-  const backendApiUrlInput = document.getElementById('backendApiUrlInput');
-
-  if (quickBackendInput && Api.getBackendUrl()) {
-    quickBackendInput.value = Api.getBackendUrl();
-  }
-  if (backendApiUrlInput && Api.getBackendUrl()) {
-    backendApiUrlInput.value = Api.getBackendUrl();
-  }
-
-  const handleConnectBackend = (url) => {
-    if (!url || !url.trim()) {
-      Api.setBackendUrl('');
-      alert('Reset to default backend URL. Reloading...');
-      location.reload();
-      return;
-    }
-    const clean = url.trim().replace(/\/+$/, '');
-    Api.setBackendUrl(clean);
-    alert(`Connected to backend: ${clean}\nReloading research dashboard...`);
-    location.reload();
-  };
-
-  if (quickConnectBtn && quickBackendInput) {
-    quickConnectBtn.addEventListener('click', () => {
-      handleConnectBackend(quickBackendInput.value);
-    });
-  }
-
-  if (openModalBtn && settingsModal) {
-    openModalBtn.addEventListener('click', () => {
-      if (backendApiUrlInput) backendApiUrlInput.value = Api.getBackendUrl();
-      settingsModal.classList.remove('hidden');
-    });
-  }
-  if (closeModalBtn && settingsModal) {
-    closeModalBtn.addEventListener('click', () => settingsModal.classList.add('hidden'));
-  }
+  openModalBtn?.addEventListener('click', () => {
+    syncSavedBackendInputs();
+    const statusDiv = document.getElementById('configTestStatus');
+    if (statusDiv) statusDiv.innerHTML = '';
+    settingsModal?.classList.remove('hidden');
+  });
+  closeModalBtn?.addEventListener('click', () => settingsModal?.classList.add('hidden'));
 
   if (saveConfigBtn) {
     saveConfigBtn.addEventListener('click', async () => {
-      const url = document.getElementById('supabaseUrlInput').value.trim();
-      const key = document.getElementById('supabaseKeyInput').value.trim();
-      const table = document.getElementById('supabaseTableInput').value.trim() || 'bioprocess_readings';
-      const backendUrl = backendApiUrlInput ? backendApiUrlInput.value.trim() : '';
+      const url = document.getElementById('supabaseUrlInput')?.value.trim() || '';
+      const key = document.getElementById('supabaseKeyInput')?.value.trim() || '';
+      const table = document.getElementById('supabaseTableInput')?.value.trim() || 'bioprocess_readings';
+      const backendUrl = document.getElementById('backendApiUrlInput')?.value.trim() || '';
       const statusDiv = document.getElementById('configTestStatus');
 
-      if (backendUrl !== Api.getBackendUrl()) {
-        Api.setBackendUrl(backendUrl);
-        if (!url || !key) {
-          location.reload();
-          return;
-        }
-      }
+      Api.setBackendUrl(backendUrl);
+      syncSavedBackendInputs();
 
-      statusDiv.innerHTML = '<span class="text-blue-400">Testing connection...</span>';
-      const res = await Api.saveSupabaseConfig(url, key, table);
-      
-      if (res.success) {
-        statusDiv.innerHTML = `<span class="text-emerald-400">✓ ${res.message}</span>`;
-        setTimeout(() => {
-          settingsModal.classList.add('hidden');
-          refreshDashboard();
-        }, 1200);
+      if (statusDiv) statusDiv.innerHTML = '<span class="text-cyan-400">Verifying server connection...</span>';
+
+      if (url && key) {
+        const res = await Api.saveSupabaseConfig(url, key, table);
+        if (res.success) {
+          if (statusDiv) statusDiv.innerHTML = `<span class="text-emerald-400">${escapeHtml(res.message)}</span>`;
+          setTimeout(() => {
+            settingsModal?.classList.add('hidden');
+            refreshDashboard();
+          }, 1000);
+        } else if (statusDiv) {
+          statusDiv.innerHTML = `<span class="text-rose-400">${escapeHtml(res.error || 'Configuration failed')}</span>`;
+        }
       } else {
-        statusDiv.innerHTML = `<span class="text-red-400">✗ ${res.error || 'Failed'}</span>`;
+        await refreshDashboard();
+        if (!Api.isOffline) {
+          if (statusDiv) statusDiv.innerHTML = '<span class="text-emerald-400">Backend endpoint connected.</span>';
+          setTimeout(() => settingsModal?.classList.add('hidden'), 900);
+        } else if (statusDiv) {
+          statusDiv.innerHTML = '<span class="text-amber-400">Saved URL, but backend did not respond yet.</span>';
+        }
       }
     });
   }
+
+  // Backdrop click & Escape key close for all modals
+  [startModal, stopModal, historyModal, settingsModal].forEach((modal) => {
+    if (!modal) return;
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) modal.classList.add('hidden');
+    });
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      [startModal, stopModal, historyModal, settingsModal].forEach((m) => m?.classList.add('hidden'));
+    }
+  });
 }
 
+// -------------------------------------------------------------
+// POLLING & 1-SECOND RUNTIME CLOCK TICKER
+// -------------------------------------------------------------
 function startAutoRefresh() {
   stopAutoRefresh();
   refreshTimer = setInterval(() => {
@@ -294,17 +471,31 @@ function stopAutoRefresh() {
   }
 }
 
+function startRuntimeClock() {
+  if (runtimeClockTimer) clearInterval(runtimeClockTimer);
+  runtimeClockTimer = setInterval(() => {
+    if (viewingHistoricalBatchId) return;
+    const batch = currentActiveBatch || lastPredictionSnapshot?.active_batch;
+    if (!batch || batch.status !== 'active' || !batch.started_at) return;
+
+    const elapsedSecs = computeBatchElapsedSeconds(batch, lastPredictionSnapshot?.metrics);
+    const formatted = formatDurationFromSeconds(elapsedSecs);
+
+    const durVal = document.getElementById('metricDuration');
+    const chartDur = document.getElementById('chartDurationDisplay');
+    if (durVal) durVal.textContent = formatted;
+    if (chartDur) chartDur.textContent = formatted;
+  }, 1000);
+}
+
 // -------------------------------------------------------------
-// MAIN DASHBOARD REFRESH LOGIC
+// MAIN DASHBOARD REFRESH
 // -------------------------------------------------------------
 async function refreshDashboard() {
   if (isRefreshing) return;
   isRefreshing = true;
 
   try {
-    // ---------------------------------------------------------
-    // CASE A: Viewing a Historical Archived Batch (Replay Mode)
-    // ---------------------------------------------------------
     if (viewingHistoricalBatchId) {
       const batchDetails = await Api.getBatchDetails(viewingHistoricalBatchId);
       if (batchDetails && batchDetails.batch) {
@@ -313,42 +504,44 @@ async function refreshDashboard() {
       return;
     }
 
-    // ---------------------------------------------------------
-    // CASE B: Live Reaction Monitoring
-    // ---------------------------------------------------------
-    document.getElementById('historicalArchiveNotice').classList.add('hidden');
+    document.getElementById('historicalArchiveNotice')?.classList.add('hidden');
 
     const [activeBatchRes, prediction, history, statusInfo, batchesRes] = await Promise.all([
       Api.getActiveBatch(),
-      Api.getPrediction(100),
-      Api.getHistory(100),
+      Api.getPrediction(1000),
+      Api.getHistory(1000),
       Api.getStatus(),
-      Api.getBatches(10)
+      Api.getBatches(12)
     ]);
 
-    currentActiveBatch = activeBatchRes?.data || null;
+    currentActiveBatch = activeBatchRes?.data || prediction?.active_batch || null;
+    lastPredictionSnapshot = prediction;
     cachedBatchesList = batchesRes?.data || [];
 
-    // Toggle offline connection banner
-    const offlineBanner = document.getElementById('backendOfflineBanner');
-    if (offlineBanner) {
-      if (Api.isOffline) {
-        offlineBanner.classList.remove('hidden');
-      } else {
-        offlineBanner.classList.add('hidden');
-      }
-    }
-
+    updateOfflineBanner(statusInfo);
     updateActiveBatchBanner(currentActiveBatch);
     updateSystemStatusPill(statusInfo, prediction?.data_source);
     updatePredictionHero(prediction);
-    updateMetricCards(prediction);
+    updateMetricCards(prediction, currentActiveBatch);
     updateLifecycleMilestones(prediction, currentActiveBatch);
     renderQuickBatchPills(cachedBatchesList);
-    updateHistoryTable(history?.data || []);
-    ChartsManager.updateCharts(history?.data || [], prediction, currentActiveBatch);
 
-    // Track when recommendation hits stationary
+    const historyPoints = history?.data || [];
+    updateHistoryTable(historyPoints);
+    if (historyPoints.length > 0) {
+      ChartsManager.updateCharts(historyPoints, prediction, currentActiveBatch);
+    } else {
+      ChartsManager.clearCharts();
+      const durEl = document.getElementById('chartDurationDisplay');
+      const startEl = document.getElementById('chartStartTimeDisplay');
+      if (startEl && currentActiveBatch?.started_at) {
+        startEl.textContent = formatClock12h(currentActiveBatch.started_at);
+      }
+      if (durEl && currentActiveBatch?.started_at) {
+        durEl.textContent = formatDurationFromSeconds(computeBatchElapsedSeconds(currentActiveBatch, prediction?.metrics));
+      }
+    }
+
     if (prediction?.phase_code === 'stationary' && !lastHarvestRecommendedAt) {
       lastHarvestRecommendedAt = new Date().toISOString();
     }
@@ -359,6 +552,17 @@ async function refreshDashboard() {
   }
 }
 
+function updateOfflineBanner(statusInfo) {
+  const banner = document.getElementById('backendOfflineBanner');
+  if (!banner) return;
+  const offline = Api.isOffline || statusInfo?.status === 'offline_preview';
+  if (offline) {
+    banner.classList.remove('hidden');
+  } else {
+    banner.classList.add('hidden');
+  }
+}
+
 function updateActiveBatchBanner(batch) {
   const nameEl = document.getElementById('batchNameDisplay');
   const sciEl = document.getElementById('batchScientistDisplay');
@@ -366,37 +570,36 @@ function updateActiveBatchBanner(batch) {
   const startEl = document.getElementById('batchStartedDisplay');
   const idEl = document.getElementById('batchIdDisplay');
   const badgeEl = document.getElementById('batchStatusBadge');
+  const stopBtn = document.getElementById('stopBatchBtn');
 
   if (!batch) {
-    if (nameEl) nameEl.innerText = 'No Active Reaction (Click "Start Reaction" to begin)';
-    if (sciEl) sciEl.innerText = 'None';
-    if (orgEl) orgEl.innerText = '--';
-    if (startEl) startEl.innerText = '--';
-    if (idEl) idEl.innerText = 'ID: None';
+    if (nameEl) nameEl.textContent = 'No Active Reaction (Click "Start Reaction" to begin)';
+    if (sciEl) sciEl.textContent = 'None';
+    if (orgEl) orgEl.textContent = '--';
+    if (startEl) startEl.textContent = '--';
+    if (idEl) idEl.textContent = 'ID: None';
     if (badgeEl) {
-      badgeEl.className = 'px-2 py-0.5 rounded bg-gray-700/50 text-gray-400 font-bold';
-      badgeEl.innerText = 'IDLE';
+      badgeEl.className = 'px-2.5 py-0.5 rounded bg-slate-800 text-slate-400 font-semibold';
+      badgeEl.textContent = 'Idle';
     }
+    if (stopBtn) stopBtn.classList.add('opacity-50');
     return;
   }
 
-  if (nameEl) nameEl.innerText = batch.batch_name;
-  if (sciEl) sciEl.innerText = batch.scientist_name;
-  if (orgEl) orgEl.innerText = batch.organism || 'S. cerevisiae';
-  if (idEl) idEl.innerText = `ID: ${batch.id.substring(0, 8)}...`;
-
-  if (startEl && batch.started_at) {
-    const sDate = new Date(batch.started_at);
-    startEl.innerText = `${sDate.toLocaleDateString([], {month:'short', day:'numeric'})} ${sDate.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: true })}`;
-  }
+  if (stopBtn) stopBtn.classList.remove('opacity-50');
+  if (nameEl) nameEl.textContent = batch.batch_name || 'Unnamed Batch';
+  if (sciEl) sciEl.textContent = batch.scientist_name || '--';
+  if (orgEl) orgEl.textContent = batch.organism || 'S. cerevisiae';
+  if (idEl) idEl.textContent = `ID: ${String(batch.id || '').substring(0, 8)}`;
+  if (startEl) startEl.textContent = formatShortDateTime(batch.started_at);
 
   if (badgeEl) {
     if (batch.status === 'active') {
-      badgeEl.className = 'px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-bold';
-      badgeEl.innerText = '● LIVE INCUBATION';
+      badgeEl.className = 'px-2.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-400/35 font-semibold';
+      badgeEl.textContent = 'Live Incubation';
     } else {
-      badgeEl.className = 'px-2 py-0.5 rounded bg-blue-500/20 text-blue-300 font-bold';
-      badgeEl.innerText = 'COMPLETED';
+      badgeEl.className = 'px-2.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-400/35 font-semibold';
+      badgeEl.textContent = 'Completed';
     }
   }
 }
@@ -407,63 +610,103 @@ function updateSystemStatusPill(statusInfo, dataSource) {
   const dot = document.getElementById('cloudStatusDot');
   if (!pill || !text || !dot) return;
 
-  if (dataSource === 'supabase' && statusInfo?.is_supabase_configured) {
-    pill.className = 'px-3 py-1.5 rounded-full text-xs font-semibold flex items-center space-x-2 bg-emerald-500/10 border border-emerald-500/30 text-emerald-400';
-    text.innerText = 'SUPABASE CLOUD LIVE';
-    dot.className = 'w-2 h-2 rounded-full bg-emerald-400 live-pulse';
+  if (Api.isOffline || dataSource === 'offline_preview') {
+    pill.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-medium flex items-center space-x-1.5 bg-amber-500/15 border border-amber-400/35 text-amber-300 shrink-0';
+    text.textContent = 'Offline Preview';
+    dot.className = 'w-1.5 h-1.5 rounded-full bg-amber-400 live-pulse';
+  } else if (dataSource === 'supabase' && statusInfo?.is_supabase_configured) {
+    pill.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-medium flex items-center space-x-1.5 bg-emerald-500/15 border border-emerald-400/35 text-emerald-300 shrink-0';
+    text.textContent = 'Supabase Cloud Live';
+    dot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-400 live-pulse';
   } else {
-    pill.className = 'px-3 py-1.5 rounded-full text-xs font-semibold flex items-center space-x-2 bg-purple-500/10 border border-purple-500/30 text-purple-400';
-    text.innerText = 'SIMULATION / TEST MODE';
-    dot.className = 'w-2 h-2 rounded-full bg-purple-400 live-pulse';
+    pill.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-medium flex items-center space-x-1.5 bg-indigo-500/15 border border-indigo-400/35 text-indigo-300 shrink-0';
+    text.textContent = 'Simulation Engine';
+    dot.className = 'w-1.5 h-1.5 rounded-full bg-indigo-400 live-pulse';
   }
 }
 
 function updatePredictionHero(pred) {
   if (!pred) return;
 
+  const heroCard = document.getElementById('decisionHeroCard');
   const statusBadge = document.getElementById('heroStatusBadge');
   const statusText = document.getElementById('heroStatusText');
   const peakText = document.getElementById('heroPeakText');
   const rateText = document.getElementById('heroRateText');
+  const trendText = document.getElementById('heroTrendText');
   const recoBox = document.getElementById('heroRecommendationBox');
   const recoText = document.getElementById('heroRecommendationText');
   const recoIcon = document.getElementById('heroRecommendationIcon');
 
-  if (statusText) statusText.innerText = pred.current_status || 'Unknown';
-  if (peakText) peakText.innerText = pred.estimated_peak || '--';
-  if (rateText) rateText.innerText = pred.growth_rate_formatted || '--';
-  if (recoText) recoText.innerText = pred.recommendation || '--';
+  if (statusText) statusText.textContent = pred.current_status || 'Awaiting Telemetry';
+  if (peakText) peakText.textContent = pred.estimated_peak || '--';
+  if (rateText) rateText.textContent = pred.growth_rate_formatted || '--';
+  if (trendText) trendText.textContent = pred.growth_trend || '--';
+  if (recoText) recoText.textContent = pred.recommendation || 'Connect sensors or start a simulated batch to begin forecasting.';
 
-  const phase = pred.phase_code || 'log';
+  const phase = pred.phase_code || 'lag';
+  if (heroCard) {
+    const borderByPhase = {
+      lag: 'border-l-blue-500 hero-phase-lag',
+      log: 'border-l-emerald-500 hero-phase-log',
+      stationary: 'border-l-amber-500 hero-phase-stationary',
+      death: 'border-l-rose-500 hero-phase-death'
+    };
+    heroCard.className = `glow-panel glow-panel-active p-5 sm:p-6 border-l-4 transition-colors duration-300 ${borderByPhase[phase] || borderByPhase.lag}`;
+  }
+
   if (statusBadge) {
-    statusBadge.className = `px-3.5 py-1 rounded-full text-xs font-bold uppercase tracking-wider badge-${phase}`;
+    statusBadge.className = `px-3 py-0.5 rounded-full text-xs font-semibold badge-${phase}`;
+    const shortLabels = {
+      lag: 'Lag Adaptation',
+      log: 'Log Phase',
+      stationary: 'Stationary Phase',
+      death: 'Decline Phase'
+    };
+    statusBadge.textContent = shortLabels[phase] || pred.current_status || 'Monitoring';
   }
 
-  if (recoBox) {
-    if (phase === 'stationary') {
-      recoBox.className = 'p-4 rounded-xl border border-amber-500/40 bg-amber-500/10 text-amber-200';
-      if (recoIcon) recoIcon.innerText = '⚠️';
-    } else if (phase === 'log') {
-      recoBox.className = 'p-4 rounded-xl border border-emerald-500/40 bg-emerald-500/10 text-emerald-200';
-      if (recoIcon) recoIcon.innerText = '🚀';
-    } else if (phase === 'death') {
-      recoBox.className = 'p-4 rounded-xl border border-red-500/40 bg-red-500/10 text-red-200';
-      if (recoIcon) recoIcon.innerText = '🛑';
-    } else {
-      recoBox.className = 'p-4 rounded-xl border border-blue-500/40 bg-blue-500/10 text-blue-200';
-      if (recoIcon) recoIcon.innerText = '⏳';
+  const recoStyles = {
+    stationary: {
+      cls: 'p-4 sm:p-5 rounded-xl border border-amber-500/40 bg-amber-500/10 text-amber-100 space-y-2 transition-colors duration-300',
+      svg: '<svg class="w-4 h-4 text-amber-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>'
+    },
+    log: {
+      cls: 'p-4 sm:p-5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 text-emerald-100 space-y-2 transition-colors duration-300',
+      svg: '<svg class="w-4 h-4 text-emerald-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/></svg>'
+    },
+    death: {
+      cls: 'p-4 sm:p-5 rounded-xl border border-rose-500/40 bg-rose-500/10 text-rose-100 space-y-2 transition-colors duration-300',
+      svg: '<svg class="w-4 h-4 text-rose-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>'
+    },
+    lag: {
+      cls: 'p-4 sm:p-5 rounded-xl border border-blue-500/40 bg-blue-500/10 text-blue-100 space-y-2 transition-colors duration-300',
+      svg: '<svg class="w-4 h-4 text-blue-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>'
     }
-  }
+  };
+
+  const activeReco = recoStyles[phase] || recoStyles.lag;
+  if (recoBox) recoBox.className = activeReco.cls;
+  if (recoIcon) recoIcon.innerHTML = activeReco.svg;
 
   const alertsContainer = document.getElementById('envAlertsContainer');
   if (alertsContainer) {
     if (pred.environmental_alerts && pred.environmental_alerts.length > 0) {
-      alertsContainer.innerHTML = pred.environmental_alerts.map(a => `
-        <div class="px-3 py-2 rounded-lg text-xs flex items-center space-x-2 ${a.type === 'danger' ? 'bg-red-500/20 text-red-300 border border-red-500/30' : 'bg-blue-500/20 text-blue-300 border border-blue-500/30'}">
-          <span>ℹ️</span>
-          <span>${a.message}</span>
-        </div>
-      `).join('');
+      alertsContainer.innerHTML = pred.environmental_alerts
+        .map(
+          (a) => `
+          <div class="px-3 py-2 rounded-lg text-xs flex items-center space-x-2 ${
+            a.type === 'danger'
+              ? 'bg-rose-500/15 text-rose-200 border border-rose-500/35'
+              : 'bg-cyan-500/15 text-cyan-200 border border-cyan-500/35'
+          }">
+            <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>
+            </svg>
+            <span>${escapeHtml(a.message)}</span>
+          </div>`
+        )
+        .join('');
       alertsContainer.classList.remove('hidden');
     } else {
       alertsContainer.classList.add('hidden');
@@ -472,217 +715,222 @@ function updatePredictionHero(pred) {
   }
 }
 
-function updateMetricCards(pred) {
-  if (!pred || !pred.latest_reading) return;
-
-  const reading = pred.latest_reading;
-  const metrics = pred.metrics || {};
+function updateMetricCards(pred, batch = null) {
+  const reading = pred?.latest_reading || null;
+  const metrics = pred?.metrics || {};
+  const activeBatchRef = batch || currentActiveBatch || pred?.active_batch || null;
 
   // Turbidity
   const turbVal = document.getElementById('metricTurbidity');
   const turbPeak = document.getElementById('metricTurbidityPeak');
-  if (turbVal) turbVal.innerText = `${reading.turbidity} NTU`;
-  if (turbPeak) turbPeak.innerText = `Peak: ${metrics.peak_turbidity || reading.turbidity} NTU`;
+  if (reading && reading.turbidity !== undefined && reading.turbidity !== null) {
+    if (turbVal) turbVal.textContent = `${reading.turbidity} NTU`;
+    if (turbPeak) turbPeak.textContent = `Peak: ${metrics.peak_turbidity ?? reading.turbidity} NTU`;
+  } else {
+    if (turbVal) turbVal.textContent = '-- NTU';
+    if (turbPeak) turbPeak.textContent = 'Awaiting reading';
+  }
 
   // Temperature
   const tempVal = document.getElementById('metricTemp');
   const tempStatus = document.getElementById('metricTempStatus');
-  if (tempVal) tempVal.innerText = `${reading.temperature} °C`;
-  if (tempStatus) {
-    if (reading.temperature >= 28.0 && reading.temperature <= 36.0) {
-      tempStatus.innerHTML = '<span class="text-emerald-400">● Optimal (30-36°C)</span>';
-    } else {
-      tempStatus.innerHTML = '<span class="text-amber-400">▲ Suboptimal</span>';
+  if (reading && reading.temperature !== undefined && reading.temperature !== null) {
+    if (tempVal) tempVal.textContent = `${reading.temperature} °C`;
+    if (tempStatus) {
+      if (reading.temperature >= 28.0 && reading.temperature <= 36.0) {
+        tempStatus.innerHTML = '<span class="text-emerald-400">Optimal (28-36 °C)</span>';
+      } else {
+        tempStatus.innerHTML = '<span class="text-amber-400">Out of Optimal Range</span>';
+      }
     }
+  } else {
+    if (tempVal) tempVal.textContent = '-- °C';
+    if (tempStatus) tempStatus.innerHTML = '<span class="text-slate-500">Thermal sensor idle</span>';
   }
 
   // pH
   const phVal = document.getElementById('metricPH');
   const phDelta = document.getElementById('metricPHDelta');
-  if (phVal) phVal.innerText = `${reading.ph}`;
-  if (phDelta) {
-    const delta = (reading.ph - 7.0).toFixed(2);
-    phDelta.innerText = `Shift: ${delta > 0 ? '+' : ''}${delta} from pH 7.0`;
+  if (reading && reading.ph !== undefined && reading.ph !== null) {
+    if (phVal) phVal.textContent = `${Number(reading.ph).toFixed(2)}`;
+    if (phDelta) {
+      const delta = (Number(reading.ph) - 7.0).toFixed(2);
+      phDelta.textContent = `Shift: ${Number(delta) > 0 ? '+' : ''}${delta} vs 7.0`;
+    }
+  } else {
+    if (phVal) phVal.textContent = '--';
+    if (phDelta) phDelta.textContent = 'Acidification idle';
   }
 
-  // Headspace Gas (CO2 / VOC)
+  // Headspace Gas
   const gasVal = document.getElementById('metricGas');
   const gasPeak = document.getElementById('metricGasPeak');
-  if (gasVal) gasVal.innerText = `${reading.gas || 400} PPM`;
-  if (gasPeak) gasPeak.innerText = `Peak: ${metrics.peak_gas || reading.gas || 400} PPM`;
+  if (reading && reading.gas !== undefined && reading.gas !== null) {
+    if (gasVal) gasVal.textContent = `${reading.gas} PPM`;
+    if (gasPeak) gasPeak.textContent = `Peak: ${metrics.peak_gas ?? reading.gas} PPM`;
+  } else {
+    if (gasVal) gasVal.textContent = '-- PPM';
+    if (gasPeak) gasPeak.textContent = 'Headspace CO2 idle';
+  }
 
-  // Batch Duration (Both Hours and Minutes)
+  // Active Reaction Duration (anchored to UTC started_at -> now / stopped_at)
   const durVal = document.getElementById('metricDuration');
   const countVal = document.getElementById('metricReadingsCount');
   if (durVal) {
-    let durText = '0 min';
-    if (metrics.batch_duration_formatted) {
-      durText = metrics.batch_duration_formatted;
-    } else if (currentActiveBatch?.started_at) {
-      const s = new Date(currentActiveBatch.started_at).getTime();
-      const e = currentActiveBatch.stopped_at ? new Date(currentActiveBatch.stopped_at).getTime() : Date.now();
-      const mTotal = Math.max(0, Math.round((e - s) / 60000));
-      const h = Math.floor(mTotal / 60);
-      const m = mTotal % 60;
-      durText = h > 0 ? `${h}h ${m}m` : `${m} min`;
-    } else if (metrics.batch_duration_hours !== undefined) {
-      const mTotal = Math.round(Number(metrics.batch_duration_hours) * 60);
-      const h = Math.floor(mTotal / 60);
-      const m = mTotal % 60;
-      durText = h > 0 ? `${h}h ${m}m` : `${m} min`;
-    }
-    durVal.innerText = durText;
+    const durSecs = computeBatchElapsedSeconds(activeBatchRef, metrics);
+    durVal.textContent = formatDurationFromSeconds(durSecs);
   }
-  if (countVal) countVal.innerText = `${metrics.total_readings || 0} samples logged`;
+  if (countVal) {
+    const count = Number(metrics.total_readings ?? (reading ? 1 : 0));
+    countVal.textContent = `${count} ${count === 1 ? 'sample' : 'samples'} logged`;
+  }
 }
 
 // -------------------------------------------------------------
-// LIFECYCLE MILESTONES (WHEN START, LOG, PEAK, HARVEST, STOP, DECAY)
+// LIFECYCLE MILESTONES
 // -------------------------------------------------------------
 function updateLifecycleMilestones(analysis, batch) {
   const ms = analysis?.phase_milestones || {};
   const metrics = analysis?.metrics || {};
 
-  // Milestone 1: Inoculation Start
+  // 1. Inoculation Start
   const startEl = document.getElementById('msStartTime');
   const startTurbEl = document.getElementById('msStartTurb');
   const startPHEl = document.getElementById('msStartPH');
 
   if (ms.inoculation_start) {
-    const sDate = new Date(ms.inoculation_start.timestamp);
-    if (startEl) startEl.innerText = `${sDate.toLocaleDateString([], {month:'short', day:'numeric'})} ${sDate.toLocaleTimeString([], {hour:'numeric', minute:'2-digit', hour12: true})}`;
-    if (startTurbEl) startTurbEl.innerText = `${ms.inoculation_start.turbidity} NTU`;
-    if (startPHEl) startPHEl.innerText = `${ms.inoculation_start.ph}`;
+    if (startEl) startEl.textContent = formatShortDateTime(ms.inoculation_start.timestamp);
+    if (startTurbEl) startTurbEl.textContent = `${ms.inoculation_start.turbidity} NTU`;
+    if (startPHEl) startPHEl.textContent = `${ms.inoculation_start.ph}`;
   } else if (batch?.started_at) {
-    const sDate = new Date(batch.started_at);
-    if (startEl) startEl.innerText = `${sDate.toLocaleDateString([], {month:'short', day:'numeric'})} ${sDate.toLocaleTimeString([], {hour:'numeric', minute:'2-digit', hour12: true})}`;
-    if (startTurbEl) startTurbEl.innerText = `105.0 NTU`;
-    if (startPHEl) startPHEl.innerText = `7.05`;
+    if (startEl) startEl.textContent = formatShortDateTime(batch.started_at);
+    if (startTurbEl) startTurbEl.textContent = '-- NTU';
+    if (startPHEl) startPHEl.textContent = '--';
+  } else {
+    if (startEl) startEl.textContent = '--';
+    if (startTurbEl) startTurbEl.textContent = '-- NTU';
+    if (startPHEl) startPHEl.textContent = '--';
   }
 
-  // Milestone 2: Log Acceleration Surge
+  // 2. Log Acceleration Surge
   const logTimeEl = document.getElementById('msLogTime');
   const logHrEl = document.getElementById('msLogTimeHr');
   const logTurbEl = document.getElementById('msLogTurb');
 
   if (ms.log_acceleration) {
-    const lDate = new Date(ms.log_acceleration.timestamp);
-    if (logTimeEl) logTimeEl.innerText = `${lDate.toLocaleTimeString([], {hour:'numeric', minute:'2-digit', hour12: true})}`;
-    if (logHrEl) logHrEl.innerText = `t=${ms.log_acceleration.time_hr}h`;
-    if (logTurbEl) logTurbEl.innerText = `${ms.log_acceleration.turbidity} NTU`;
+    if (logTimeEl) logTimeEl.textContent = formatClock12h(ms.log_acceleration.timestamp);
+    if (logHrEl) logHrEl.textContent = `t=${ms.log_acceleration.time_hr}h`;
+    if (logTurbEl) logTurbEl.textContent = `${ms.log_acceleration.turbidity} NTU`;
   } else {
-    if (logTimeEl) logTimeEl.innerText = analysis?.phase_code === 'lag' ? 'In Adaptation' : 'Early Log';
-    if (logHrEl) logHrEl.innerText = 't=~1.5h';
-    if (logTurbEl) logTurbEl.innerText = '--';
+    if (logTimeEl) logTimeEl.textContent = analysis?.phase_code === 'lag' ? 'In Adaptation' : 'Pending';
+    if (logHrEl) logHrEl.textContent = '--';
+    if (logTurbEl) logTurbEl.textContent = '-- NTU';
   }
 
-  // Milestone 3: Peak Biomass
+  // 3. Peak Biomass
   const peakTimeEl = document.getElementById('msPeakTime');
   const peakHrEl = document.getElementById('msPeakTimeHr');
   const peakTurbEl = document.getElementById('msPeakTurb');
 
   if (ms.peak_biomass) {
-    const pDate = new Date(ms.peak_biomass.timestamp);
-    if (peakTimeEl) peakTimeEl.innerText = `${pDate.toLocaleDateString([], {month:'short', day:'numeric'})} ${pDate.toLocaleTimeString([], {hour:'numeric', minute:'2-digit', hour12: true})}`;
-    if (peakHrEl) peakHrEl.innerText = `t=${ms.peak_biomass.time_hr}h`;
-    if (peakTurbEl) peakTurbEl.innerText = `${ms.peak_biomass.turbidity} NTU`;
+    if (peakTimeEl) peakTimeEl.textContent = formatShortDateTime(ms.peak_biomass.timestamp);
+    if (peakHrEl) peakHrEl.textContent = `t=${ms.peak_biomass.time_hr}h`;
+    if (peakTurbEl) peakTurbEl.textContent = `${ms.peak_biomass.turbidity} NTU`;
   } else if (batch?.peak_turbidity) {
-    if (peakTimeEl) peakTimeEl.innerText = 'Recorded at Peak';
-    if (peakHrEl) peakHrEl.innerText = 'Max Yield';
-    if (peakTurbEl) peakTurbEl.innerText = `${batch.peak_turbidity} NTU`;
+    if (peakTimeEl) peakTimeEl.textContent = 'Recorded Peak';
+    if (peakHrEl) peakHrEl.textContent = 'Max Yield';
+    if (peakTurbEl) peakTurbEl.textContent = `${batch.peak_turbidity} NTU`;
   } else {
-    if (peakTimeEl) peakTimeEl.innerText = analysis?.estimated_peak || 'Estimating...';
-    if (peakHrEl) peakHrEl.innerText = '--';
-    if (peakTurbEl) peakTurbEl.innerText = `Proj: ${metrics.predicted_carrying_capacity_K || 795} NTU`;
+    if (peakTimeEl) peakTimeEl.textContent = analysis?.estimated_peak || 'Estimating...';
+    if (peakHrEl) peakHrEl.textContent = '--';
+    if (peakTurbEl) peakTurbEl.textContent = `Proj: ${metrics.predicted_carrying_capacity_K || 795} NTU`;
   }
 
-  // Milestone 4: Harvest Alert
+  // 4. Harvest Window Alert
   const recoTimeEl = document.getElementById('msRecoTime');
   const recoHrEl = document.getElementById('msRecoTimeHr');
   const peakGasEl = document.getElementById('msPeakGas');
 
   if (ms.harvest_window) {
-    const rDate = new Date(ms.harvest_window.timestamp);
-    if (recoTimeEl) recoTimeEl.innerText = rDate.toLocaleTimeString([], {hour:'numeric', minute:'2-digit', hour12: true});
-    if (recoHrEl) recoHrEl.innerText = `t=${ms.harvest_window.time_hr}h`;
+    const hwTimeHr = ms.harvest_window.time_hr ?? ms.harvest_window.projected_time_hr;
+    if (recoTimeEl) recoTimeEl.textContent = formatClock12h(ms.harvest_window.timestamp);
+    if (recoHrEl) recoHrEl.textContent = hwTimeHr !== undefined ? `t=${hwTimeHr}h` : 'Target';
   } else if (batch?.harvest_recommended_at) {
-    const rDate = new Date(batch.harvest_recommended_at);
-    if (recoTimeEl) recoTimeEl.innerText = rDate.toLocaleTimeString([], {hour:'numeric', minute:'2-digit', hour12: true});
-    if (recoHrEl) recoHrEl.innerText = 'Stationary Hit';
+    if (recoTimeEl) recoTimeEl.textContent = formatClock12h(batch.harvest_recommended_at);
+    if (recoHrEl) recoHrEl.textContent = 'Stationary Hit';
   } else {
-    if (recoTimeEl) recoTimeEl.innerText = 'Pending Peak';
-    if (recoHrEl) recoHrEl.innerText = 'Armed';
+    if (recoTimeEl) recoTimeEl.textContent = 'Pending Peak';
+    if (recoHrEl) recoHrEl.textContent = 'Armed';
   }
-  if (peakGasEl) peakGasEl.innerText = `${metrics.peak_gas || batch?.peak_gas || 400} PPM`;
+  if (peakGasEl) peakGasEl.textContent = `${metrics.peak_gas ?? batch?.peak_gas ?? '--'} PPM`;
 
-  // Milestone 5: Action Stop / Harvest Adherence
+  // 5. Reaction Stop & Adherence
   const stopTimeEl = document.getElementById('msStopTime');
   const stopAdhEl = document.getElementById('msStopAdherence');
   const adhTextEl = document.getElementById('msAdherenceText');
 
   if (batch?.stopped_at) {
-    const stDate = new Date(batch.stopped_at);
-    if (stopTimeEl) stopTimeEl.innerText = `${stDate.toLocaleDateString([], {month:'short', day:'numeric'})} ${stDate.toLocaleTimeString([], {hour:'numeric', minute:'2-digit', hour12: true})}`;
-    
+    if (stopTimeEl) stopTimeEl.textContent = formatShortDateTime(batch.stopped_at);
     if (batch.harvest_delay_minutes === 0 || batch.harvest_delay_minutes === null) {
       if (stopAdhEl) {
-        stopAdhEl.innerText = '✓ On-Time';
-        stopAdhEl.className = 'text-[10px] text-emerald-400 font-bold mono-font';
+        stopAdhEl.textContent = 'On-Time';
+        stopAdhEl.className = 'text-[10px] text-emerald-400 font-semibold mono-font';
       }
-      if (adhTextEl) adhTextEl.innerText = 'Harvested on target';
+      if (adhTextEl) adhTextEl.textContent = 'Harvested on target';
     } else {
       if (stopAdhEl) {
-        stopAdhEl.innerText = `+${batch.harvest_delay_minutes}m`;
-        stopAdhEl.className = 'text-[10px] text-amber-400 font-bold mono-font';
+        stopAdhEl.textContent = `+${batch.harvest_delay_minutes}m`;
+        stopAdhEl.className = 'text-[10px] text-amber-400 font-semibold mono-font';
       }
-      if (adhTextEl) adhTextEl.innerText = `${batch.harvest_delay_minutes} min post-peak`;
+      if (adhTextEl) adhTextEl.textContent = `${batch.harvest_delay_minutes} min post-peak`;
     }
-  } else {
-    if (stopTimeEl) stopTimeEl.innerText = 'Reaction In Progress';
+  } else if (batch) {
+    if (stopTimeEl) stopTimeEl.textContent = 'Reaction In Progress';
     if (stopAdhEl) {
-      stopAdhEl.innerText = 'Live';
+      stopAdhEl.textContent = 'Live';
       stopAdhEl.className = 'text-[10px] text-cyan-400 font-semibold mono-font';
     }
-    if (adhTextEl) adhTextEl.innerText = 'Ready to Harvest';
+    if (adhTextEl) adhTextEl.textContent = 'Monitoring plateau';
+  } else {
+    if (stopTimeEl) stopTimeEl.textContent = '--';
+    if (stopAdhEl) stopAdhEl.textContent = 'Idle';
+    if (adhTextEl) adhTextEl.textContent = 'No active batch';
   }
 
-  // Milestone 6: Decay / Dying Phase
+  // 6. Decay / Lysis Check
   const decayTimeEl = document.getElementById('msDecayTime');
   const decayPillEl = document.getElementById('msDecayStatusPill');
   const decayDetailEl = document.getElementById('msDecayDetail');
 
-  if (ms.decline_death) {
-    const dDate = new Date(ms.decline_death.timestamp);
-    if (decayTimeEl) decayTimeEl.innerText = `${dDate.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'})} (t=${ms.decline_death.time_hr}h)`;
+  if (ms.decline_death && ms.decline_death.timestamp) {
+    if (decayTimeEl) decayTimeEl.textContent = `${formatClock12h(ms.decline_death.timestamp)} (t=${ms.decline_death.time_hr}h)`;
     if (decayPillEl) {
-      decayPillEl.innerText = 'DECAY ACTIVE';
-      decayPillEl.className = 'text-[10px] text-red-400 font-bold';
+      decayPillEl.textContent = 'Decay Active';
+      decayPillEl.className = 'text-[10px] text-rose-400 font-semibold';
     }
     if (decayDetailEl) {
-      decayDetailEl.innerText = `Lost -${ms.decline_death.loss_ntu} NTU`;
-      decayDetailEl.className = 'text-red-300 font-semibold';
+      decayDetailEl.textContent = `Lost -${ms.decline_death.loss_ntu} NTU`;
+      decayDetailEl.className = 'text-[11px] text-rose-300 font-medium';
+    }
+  } else if (batch?.status === 'completed') {
+    if (decayTimeEl) decayTimeEl.textContent = 'Decay Prevented';
+    if (decayPillEl) {
+      decayPillEl.textContent = 'Preserved';
+      decayPillEl.className = 'text-[10px] text-emerald-400 font-semibold';
+    }
+    if (decayDetailEl) {
+      decayDetailEl.textContent = 'Harvested prior to lysis';
+      decayDetailEl.className = 'text-[11px] text-emerald-300';
     }
   } else {
-    if (batch?.status === 'completed') {
-      if (decayTimeEl) decayTimeEl.innerText = 'Decay Prevented';
-      if (decayPillEl) {
-        decayPillEl.innerText = 'Preserved';
-        decayPillEl.className = 'text-[10px] text-emerald-400 font-bold';
-      }
-      if (decayDetailEl) {
-        decayDetailEl.innerText = 'Harvested prior to lysis';
-        decayDetailEl.className = 'text-emerald-300';
-      }
-    } else {
-      if (decayTimeEl) decayTimeEl.innerText = 'None Detected';
-      if (decayPillEl) {
-        decayPillEl.innerText = 'Viable';
-        decayPillEl.className = 'text-[10px] text-emerald-400 font-semibold';
-      }
-      if (decayDetailEl) {
-        decayDetailEl.innerText = 'High cell viability';
-        decayDetailEl.className = 'text-gray-300';
-      }
+    if (decayTimeEl) decayTimeEl.textContent = 'None Detected';
+    if (decayPillEl) {
+      decayPillEl.textContent = 'Viable';
+      decayPillEl.className = 'text-[10px] text-emerald-400 font-semibold';
+    }
+    if (decayDetailEl) {
+      decayDetailEl.textContent = 'Biomass intact';
+      decayDetailEl.className = 'text-[11px] text-emerald-300';
     }
   }
 
@@ -690,17 +938,21 @@ function updateLifecycleMilestones(analysis, batch) {
   const mBadge = document.getElementById('milestoneBatchBadge');
   if (mBadge) {
     if (viewingHistoricalBatchId) {
-      mBadge.className = 'px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-amber-500/20 text-amber-300 border border-amber-500/30';
-      mBadge.innerText = `Archive Replay: ${batch?.batch_name ? batch.batch_name.substring(0, 22) + '...' : 'Past Reaction'}`;
+      mBadge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-400/35';
+      const labelName = batch?.batch_name ? batch.batch_name.substring(0, 22) : 'Past Reaction';
+      mBadge.textContent = `Archive: ${labelName}`;
+    } else if (batch) {
+      mBadge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-400/35';
+      mBadge.textContent = 'Live Reactor';
     } else {
-      mBadge.className = 'px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-emerald-500/20 text-emerald-300 border border-emerald-500/30';
-      mBadge.innerText = 'Active Reaction Live';
+      mBadge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-slate-800 text-slate-400 border border-slate-700';
+      mBadge.textContent = 'Standby';
     }
   }
 }
 
 // -------------------------------------------------------------
-// HORIZONTAL PAST REACTIONS QUICK-PICKER CAROUSEL
+// HORIZONTAL QUICK-PICKER PILLS
 // -------------------------------------------------------------
 function renderQuickBatchPills(batches = []) {
   const container = document.getElementById('quickBatchPillsContainer');
@@ -709,35 +961,44 @@ function renderQuickBatchPills(batches = []) {
   const isLiveActive = !viewingHistoricalBatchId;
 
   let html = `
-    <button class="quick-pill-btn px-2.5 py-1 rounded-lg text-xs font-bold transition-all shrink-0 flex items-center space-x-1.5 ${isLiveActive ? 'bg-emerald-500 text-black shadow-md shadow-emerald-500/20' : 'bg-gray-800/80 text-gray-300 hover:bg-gray-700 border border-white/5'}" data-action="live">
-      <span class="w-2 h-2 rounded-full ${isLiveActive ? 'bg-black' : 'bg-emerald-400'}"></span>
-      <span>● Live Active</span>
+    <button class="quick-pill-btn px-3 py-1 rounded-lg text-xs font-semibold transition-all shrink-0 flex items-center space-x-1.5 ${
+      isLiveActive
+        ? 'bg-emerald-500 text-slate-950 shadow-sm shadow-emerald-500/25'
+        : 'bg-[#08101a] text-slate-300 hover:text-white border border-slate-700/80'
+    }" data-action="live">
+      <span class="w-1.5 h-1.5 rounded-full ${isLiveActive ? 'bg-slate-950' : 'bg-emerald-400'}"></span>
+      <span>Live Batch</span>
     </button>
   `;
 
-  batches.forEach(b => {
+  batches.forEach((b) => {
     const isSelected = viewingHistoricalBatchId === b.id;
-    const shortName = b.batch_name.length > 20 ? b.batch_name.substring(0, 18) + '...' : b.batch_name;
+    const rawName = String(b.batch_name || 'Batch');
+    const shortName = rawName.length > 22 ? `${rawName.substring(0, 20)}...` : rawName;
     const isCompleted = b.status === 'completed';
 
     html += `
-      <button class="quick-pill-btn px-2.5 py-1 rounded-lg text-xs font-semibold transition-all shrink-0 flex items-center space-x-1.5 ${isSelected ? 'bg-amber-500 text-black font-bold shadow-md shadow-amber-500/20' : 'bg-gray-800/80 text-gray-300 hover:bg-gray-700 border border-white/5'}" data-id="${b.id}">
-        <span class="w-1.5 h-1.5 rounded-full ${isCompleted ? 'bg-blue-400' : 'bg-cyan-400'}"></span>
-        <span>${shortName}</span>
+      <button class="quick-pill-btn px-3 py-1 rounded-lg text-xs font-medium transition-all shrink-0 flex items-center space-x-1.5 ${
+        isSelected
+          ? 'bg-amber-400 text-slate-950 font-semibold shadow-sm shadow-amber-500/25'
+          : 'bg-[#08101a] text-slate-300 hover:text-white border border-slate-700/80'
+      }" data-id="${escapeHtml(b.id)}">
+        <span class="w-1.5 h-1.5 rounded-full ${isSelected ? 'bg-slate-950' : isCompleted ? 'bg-cyan-400' : 'bg-emerald-400'}"></span>
+        <span>${escapeHtml(shortName)}</span>
       </button>
     `;
   });
 
   container.innerHTML = html;
 
-  container.querySelectorAll('.quick-pill-btn').forEach(btn => {
+  container.querySelectorAll('.quick-pill-btn').forEach((btn) => {
     btn.addEventListener('click', async (e) => {
       const action = e.currentTarget.dataset.action;
       const batchId = e.currentTarget.dataset.id;
 
       if (action === 'live') {
         viewingHistoricalBatchId = null;
-        document.getElementById('historicalArchiveNotice').classList.add('hidden');
+        document.getElementById('historicalArchiveNotice')?.classList.add('hidden');
         await refreshDashboard();
       } else if (batchId) {
         viewingHistoricalBatchId = batchId;
@@ -747,29 +1008,36 @@ function renderQuickBatchPills(batches = []) {
   });
 }
 
+// -------------------------------------------------------------
+// LIVE TELEMETRY PACKET LOG TABLE
+// -------------------------------------------------------------
 function updateHistoryTable(data) {
   const tbody = document.getElementById('telemetryTableBody');
   if (!tbody) return;
 
   if (!data || data.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="6" class="py-6 text-center text-gray-500">No telemetry packets recorded yet.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="6" class="py-8 text-center text-slate-500">No telemetry packets logged for this reaction yet.</td></tr>';
     return;
   }
 
-  const recent = [...data].reverse().slice(0, 8);
-  tbody.innerHTML = recent.map((r) => {
-    const timeStr = new Date(r.created_at).toLocaleTimeString();
-    return `
-      <tr class="border-b border-white/5 hover:bg-white/[0.02] transition-colors text-xs">
-        <td class="py-2.5 px-3 text-gray-400 mono-font">${timeStr}</td>
-        <td class="py-2.5 px-3 font-semibold text-emerald-400 mono-font">${r.turbidity} NTU</td>
-        <td class="py-2.5 px-3 text-orange-300 mono-font">${r.temperature} °C</td>
-        <td class="py-2.5 px-3 text-purple-300 mono-font">${r.ph}</td>
-        <td class="py-2.5 px-3 text-cyan-300 mono-font">${r.gas ? r.gas + ' PPM' : '400 PPM'}</td>
-        <td class="py-2.5 px-3 text-gray-400">${r.device_id || 'ESP32'}</td>
-      </tr>
-    `;
-  }).join('');
+  const recent = [...data].reverse().slice(0, 10);
+  tbody.innerHTML = recent
+    .map((r) => {
+      const timeStr = formatClockWithSeconds(r.created_at || r.timestamp);
+      const gasVal = r.gas !== undefined && r.gas !== null ? `${r.gas} PPM` : '--';
+      const phVal = r.ph !== undefined && r.ph !== null ? Number(r.ph).toFixed(2) : '--';
+      return `
+        <tr class="border-b border-slate-800/70 hover:bg-slate-800/30 transition-colors text-xs">
+          <td class="py-2.5 px-3 text-slate-400 mono-font">${escapeHtml(timeStr)}</td>
+          <td class="py-2.5 px-3 font-semibold text-emerald-400 mono-font">${escapeHtml(r.turbidity)} NTU</td>
+          <td class="py-2.5 px-3 text-orange-300 mono-font">${escapeHtml(r.temperature)} °C</td>
+          <td class="py-2.5 px-3 text-indigo-300 mono-font">${escapeHtml(phVal)}</td>
+          <td class="py-2.5 px-3 text-cyan-300 mono-font">${escapeHtml(gasVal)}</td>
+          <td class="py-2.5 px-3 text-slate-400">${escapeHtml(r.device_id || 'ESP32')}</td>
+        </tr>
+      `;
+    })
+    .join('');
 }
 
 // -------------------------------------------------------------
@@ -779,80 +1047,78 @@ async function loadPastBatchesList() {
   const container = document.getElementById('batchesListContainer');
   if (!container) return;
 
-  container.innerHTML = '<div class="text-center py-6 text-cyan-400">Fetching past bioprocess records...</div>';
+  container.innerHTML = '<div class="text-center py-8 text-cyan-400">Fetching past bioprocess runs...</div>';
   const res = await Api.getBatches(20);
   const batches = res?.data || [];
 
   if (batches.length === 0) {
-    container.innerHTML = '<div class="text-center py-6 text-gray-500">No past experiments recorded yet.</div>';
+    container.innerHTML = '<div class="text-center py-8 text-slate-500">No past experiments recorded yet.</div>';
     return;
   }
 
-  container.innerHTML = batches.map(b => {
-    const sDate = new Date(b.started_at || b.created_at);
-    const dateStr = sDate.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
-    const timeStr = sDate.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: true });
-    const isCompleted = b.status === 'completed';
+  container.innerHTML = batches
+    .map((b) => {
+      const startIso = b.started_at || b.created_at;
+      const startMs = parseUtcMs(startIso);
+      const sDate = new Date(startMs);
+      const dateStr = Number.isNaN(startMs)
+        ? '--'
+        : sDate.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
+      const timeStr = formatClock12h(startMs);
+      const isCompleted = b.status === 'completed';
 
-    // Calculate exact runtime in hours and minutes
-    const startMs = sDate.getTime();
-    const endMs = b.stopped_at ? new Date(b.stopped_at).getTime() : Date.now();
-    const totalMins = Math.max(1, Math.round((endMs - startMs) / 60000));
-    const durH = Math.floor(totalMins / 60);
-    const durM = totalMins % 60;
-    const runtimeStr = durH > 0 ? `${durH}h ${durM}m` : `${durM} min`;
+      const endMs = b.stopped_at ? parseUtcMs(b.stopped_at) : Date.now();
+      const durSecs = !Number.isNaN(startMs) && !Number.isNaN(endMs) ? Math.max(0, Math.floor((endMs - startMs) / 1000)) : 0;
+      const runtimeStr = formatDurationFromSeconds(durSecs);
+      const stopTimeStr = b.stopped_at ? formatClock12h(b.stopped_at) : '';
 
-    let stopTimeStr = '';
-    if (b.stopped_at) {
-      stopTimeStr = new Date(b.stopped_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: true });
-    }
-
-    let adherenceBadge = '';
-    if (isCompleted) {
-      if (b.harvest_delay_minutes === 0 || b.harvest_delay_minutes === null) {
-        adherenceBadge = '<span class="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px] font-semibold">✓ On-Time Harvest</span>';
+      let adherenceBadge = '';
+      if (isCompleted) {
+        if (b.harvest_delay_minutes === 0 || b.harvest_delay_minutes === null || b.harvest_delay_minutes === undefined) {
+          adherenceBadge = '<span class="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-400/35 text-[10px] font-semibold">On-Time Harvest</span>';
+        } else {
+          adherenceBadge = `<span class="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-400/35 text-[10px] font-semibold">+${b.harvest_delay_minutes}m Delay</span>`;
+        }
       } else {
-        adherenceBadge = `<span class="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px] font-semibold">+${b.harvest_delay_minutes}m Delay</span>`;
+        adherenceBadge = '<span class="px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-400/35 text-[10px] font-semibold">In Progress</span>';
       }
-    } else {
-      adherenceBadge = '<span class="px-2 py-0.5 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 text-[10px] font-semibold">● In Progress</span>';
-    }
 
-    return `
-      <div class="glass-panel p-4 rounded-xl border border-white/10 hover:border-cyan-500/40 transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div class="space-y-1">
-          <div class="flex items-center space-x-2">
-            <span class="font-bold text-white text-sm">${b.batch_name}</span>
-            ${adherenceBadge}
+      return `
+        <div class="bg-[#08101a] p-4 rounded-xl border border-slate-800 hover:border-cyan-400/45 transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div class="space-y-1.5 min-w-0">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="font-display font-semibold text-white text-sm truncate">${escapeHtml(b.batch_name)}</span>
+              ${adherenceBadge}
+            </div>
+            <div class="text-slate-400 text-xs flex flex-wrap gap-x-4 gap-y-1">
+              <span>Scientist: <strong class="text-slate-200">${escapeHtml(b.scientist_name || '--')}</strong></span>
+              <span>Strain: <strong class="text-emerald-400 italic">${escapeHtml(b.organism || 'S. cerevisiae')}</strong></span>
+              <span>Started: <span class="mono-font text-slate-300">${escapeHtml(dateStr)}, ${escapeHtml(timeStr)}</span></span>
+              ${stopTimeStr ? `<span>Stopped: <span class="mono-font text-slate-300">${escapeHtml(stopTimeStr)}</span></span>` : ''}
+              <span>Runtime: <strong class="text-cyan-300 mono-font">${escapeHtml(runtimeStr)}</strong></span>
+            </div>
+            ${b.notes ? `<div class="text-[11px] text-slate-500 italic">"${escapeHtml(b.notes)}"</div>` : ''}
           </div>
-          <div class="text-gray-400 text-xs flex flex-wrap gap-x-4">
-            <span>Scientist: <strong class="text-gray-300">${b.scientist_name}</strong></span>
-            <span>Organism: <strong class="text-emerald-400">${b.organism || 'S. cerevisiae'}</strong></span>
-            <span>Started: <span class="mono-font text-gray-300">${dateStr} at ${timeStr}</span></span>
-            ${stopTimeStr ? `<span>Stopped: <span class="mono-font text-gray-300">${stopTimeStr}</span></span>` : ''}
-            <span>Runtime: <strong class="text-cyan-300 mono-font font-bold">${runtimeStr}</strong></span>
+
+          <div class="flex items-center justify-between sm:justify-end space-x-4 shrink-0 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-800/80">
+            <div class="sm:text-right text-xs">
+              <div class="text-emerald-400 font-semibold mono-font">${escapeHtml(b.peak_turbidity || 0)} NTU</div>
+              <div class="text-[10px] text-slate-500">Peak Biomass</div>
+            </div>
+            <button class="replay-batch-btn px-3.5 py-2 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-400/35 text-xs font-semibold transition-colors" data-id="${escapeHtml(b.id)}">
+              Replay →
+            </button>
           </div>
-          ${b.notes ? `<div class="text-[11px] text-gray-500 italic mt-0.5">"${b.notes}"</div>` : ''}
         </div>
+      `;
+    })
+    .join('');
 
-        <div class="flex items-center space-x-3 shrink-0">
-          <div class="text-right text-xs">
-            <div class="text-emerald-400 font-bold mono-font">${b.peak_turbidity || 0} NTU</div>
-            <div class="text-[10px] text-gray-500">Peak Biomass</div>
-          </div>
-          <button class="replay-batch-btn px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 border border-cyan-500/40 text-xs font-bold transition-all" data-id="${b.id}">
-            Inspect & Replay →
-          </button>
-        </div>
-      </div>
-    `;
-  }).join('');
-
-  container.querySelectorAll('.replay-batch-btn').forEach(btn => {
+  container.querySelectorAll('.replay-batch-btn').forEach((btn) => {
     btn.addEventListener('click', async (e) => {
       const batchId = e.currentTarget.dataset.id;
       viewingHistoricalBatchId = batchId;
-      document.getElementById('historyModal').classList.add('hidden');
+      document.getElementById('historyModal')?.classList.add('hidden');
       await refreshDashboard();
     });
   });
@@ -861,22 +1127,27 @@ async function loadPastBatchesList() {
 function renderHistoricalBatch(details) {
   const batch = details.batch;
   const readings = details.readings || [];
-  const analysis = details.analysis || {};
+  const analysis = details.analysis || details.analytics || {};
 
   const notice = document.getElementById('historicalArchiveNotice');
   const noticeText = document.getElementById('historicalNoticeText');
   if (notice) {
     notice.classList.remove('hidden');
     if (noticeText) {
-      noticeText.innerHTML = `Viewing historical archive of <strong>${batch.batch_name}</strong> (Inoculated by <em>${batch.scientist_name}</em>). Total readings stored: ${readings.length}.`;
+      noticeText.innerHTML = `Viewing archive for <strong>${escapeHtml(batch.batch_name)}</strong> (${escapeHtml(batch.scientist_name || 'Researcher')}). Stored telemetry samples: ${readings.length}.`;
     }
   }
 
   updateActiveBatchBanner(batch);
   updatePredictionHero(analysis);
-  updateMetricCards(analysis);
+  updateMetricCards(analysis, batch);
   updateLifecycleMilestones(analysis, batch);
   renderQuickBatchPills(cachedBatchesList);
   updateHistoryTable(readings);
-  ChartsManager.updateCharts(readings, analysis, batch);
+
+  if (readings.length > 0) {
+    ChartsManager.updateCharts(readings, analysis, batch);
+  } else {
+    ChartsManager.clearCharts();
+  }
 }

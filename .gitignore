@@ -18,3 +18,9 @@ Thumbs.db
 Desktop.ini
 .DS_Store
 
+# Local Hardware Test Sketches (contains WiFi/Supabase credentials)
+ESP32.C++
+ESP32CODE.c
+ESP32_CODE/
+
+

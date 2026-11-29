@@ -135,7 +135,7 @@ def get_batch_details(batch_id):
     if not batch_meta:
         return jsonify({"error": f"Batch with id '{batch_id}' not found."}), 404
 
-    analysis = GrowthEngine.analyze(readings) if readings else GrowthEngine._empty_response()
+    analysis = GrowthEngine.analyze(readings, batch_meta=batch_meta) if readings else GrowthEngine._empty_response(batch_meta=batch_meta)
     return jsonify({
         "batch": batch_meta,
         "readings_count": len(readings),
@@ -157,8 +157,12 @@ def get_latest_telemetry():
 
 @app.route("/api/telemetry/history", methods=["GET"])
 def get_history():
-    limit = request.args.get("limit", default=100, type=int)
+    limit = request.args.get("limit", default=1000, type=int)
     batch_id = request.args.get("batch_id")
+    if not batch_id:
+        active_b, _ = supabase_service.get_active_batch()
+        if active_b and active_b.get("id"):
+            batch_id = active_b["id"]
     readings, source = supabase_service.get_recent_readings(limit=limit, batch_id=batch_id)
     return jsonify({
         "count": len(readings),
@@ -168,12 +172,20 @@ def get_history():
 
 @app.route("/api/analytics/predict", methods=["GET"])
 def get_prediction():
-    limit = request.args.get("limit", default=100, type=int)
+    limit = request.args.get("limit", default=1000, type=int)
     batch_id = request.args.get("batch_id")
-    readings, source = supabase_service.get_recent_readings(limit=limit, batch_id=batch_id)
-    analysis = GrowthEngine.analyze(readings)
-    analysis["data_source"] = source
     active_batch, _ = supabase_service.get_active_batch()
+    target_batch = active_batch
+    if batch_id:
+        b_meta, _ = supabase_service.get_batch_details(batch_id)
+        if b_meta:
+            target_batch = b_meta
+    elif active_batch and active_batch.get("id"):
+        batch_id = active_batch["id"]
+
+    readings, source = supabase_service.get_recent_readings(limit=limit, batch_id=batch_id)
+    analysis = GrowthEngine.analyze(readings, batch_meta=target_batch)
+    analysis["data_source"] = source
     analysis["active_batch"] = active_batch
     return jsonify(analysis)
 

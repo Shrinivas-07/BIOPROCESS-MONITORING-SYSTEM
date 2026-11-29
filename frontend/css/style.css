@@ -1,83 +1,149 @@
-@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Space+Grotesk:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap');
+
+@property --glow-angle {
+  syntax: '<angle>';
+  initial-value: 0deg;
+  inherits: false;
+}
 
 :root {
-  --bg-primary: #0a0e17;
-  --bg-secondary: #111827;
-  --bg-card: rgba(17, 24, 39, 0.75);
-  --border-color: rgba(255, 255, 255, 0.08);
-  --border-hover: rgba(255, 255, 255, 0.18);
-  
-  --text-main: #f3f4f6;
-  --text-muted: #9ca3af;
-  --text-dim: #6b7280;
+  --bg-canvas: #050a0f;
+  --bg-surface: rgba(11, 20, 30, 0.86);
+  --bg-elevated: rgba(17, 30, 44, 0.94);
+  --border-subtle: rgba(148, 163, 184, 0.12);
+  --border-hover: rgba(56, 189, 248, 0.32);
+
+  --text-main: #f1f5f9;
+  --text-muted: #94a3b8;
+  --text-dim: #64748b;
 
   --emerald: #10b981;
-  --emerald-glow: rgba(16, 185, 129, 0.25);
   --amber: #f59e0b;
-  --amber-glow: rgba(245, 158, 11, 0.25);
   --blue: #3b82f6;
-  --blue-glow: rgba(59, 130, 246, 0.25);
-  --purple: #8b5cf6;
-  --purple-glow: rgba(139, 92, 246, 0.25);
-  --red: #ef4444;
-  --cyan: #06b6d4;
-  --cyan-glow: rgba(6, 182, 212, 0.25);
+  --indigo: #818cf8;
+  --coral: #fb7185;
+  --aqua: #06b6d4;
+  --orange: #fb923c;
 }
 
 * {
   box-sizing: border-box;
   margin: 0;
   padding: 0;
-  font-family: 'Plus Jakarta Sans', sans-serif;
+}
+
+html {
+  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  background-color: var(--bg-canvas);
+  color: var(--text-main);
+  overflow-x: clip;
 }
 
 body {
-  background-color: var(--bg-primary);
+  background-color: var(--bg-canvas);
   color: var(--text-main);
   min-height: 100vh;
   position: relative;
-  overflow-x: hidden;
+  overflow-x: clip;
+  -webkit-font-smoothing: antialiased;
 }
 
-/* Background Ambient Glows */
-.ambient-glow-1 {
-  position: fixed;
-  top: -150px;
-  left: 20%;
-  width: 500px;
-  height: 500px;
-  background: radial-gradient(circle, rgba(16, 185, 129, 0.12) 0%, transparent 70%);
-  pointer-events: none;
-  z-index: 0;
+.font-display {
+  font-family: 'Space Grotesk', sans-serif;
+  letter-spacing: -0.02em;
 }
 
-.ambient-glow-2 {
-  position: fixed;
-  bottom: -150px;
-  right: 15%;
-  width: 550px;
-  height: 550px;
-  background: radial-gradient(circle, rgba(6, 182, 212, 0.1) 0%, transparent 70%);
-  pointer-events: none;
-  z-index: 0;
-}
-
-/* Glassmorphism Card Style */
-.glass-panel {
-  background: var(--bg-card);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  border: 1px solid var(--border-color);
-  border-radius: 16px;
-  transition: border-color 0.2s ease, transform 0.2s ease;
-}
-
-.glass-panel:hover {
-  border-color: var(--border-hover);
+.font-editorial {
+  font-family: 'Instrument Serif', Georgia, serif;
 }
 
 .mono-font {
-  font-family: 'JetBrains Mono', monospace;
+  font-family: 'IBM Plex Mono', monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Bioluminescent Background Atmosphere */
+.bio-atmosphere {
+  position: fixed;
+  inset: 0;
+  background:
+    radial-gradient(ellipse 75% 45% at 10% -5%, rgba(16, 185, 129, 0.12), transparent 55%),
+    radial-gradient(ellipse 65% 45% at 92% 10%, rgba(6, 182, 212, 0.11), transparent 55%),
+    radial-gradient(ellipse 60% 45% at 50% 100%, rgba(129, 140, 248, 0.08), transparent 55%);
+  pointer-events: none;
+  z-index: 0;
+}
+
+/* Surface Cards with Animated Glowing Borders */
+.glass-panel,
+.glow-panel {
+  position: relative;
+  background: var(--bg-surface);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid var(--border-subtle);
+  border-radius: 16px;
+  transition: border-color 0.25s ease, box-shadow 0.3s ease, background-color 0.25s ease, transform 0.25s ease;
+}
+
+.glow-panel::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1px;
+  background: conic-gradient(
+    from var(--glow-angle),
+    transparent 0deg,
+    rgba(16, 185, 129, 0.55) 75deg,
+    rgba(6, 182, 212, 0.6) 150deg,
+    rgba(245, 158, 11, 0.45) 220deg,
+    transparent 290deg
+  );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  opacity: 0;
+  transition: opacity 0.3s ease;
+  pointer-events: none;
+}
+
+.glow-panel-hover:hover {
+  border-color: var(--border-hover);
+  box-shadow: 0 14px 32px -14px rgba(6, 182, 212, 0.22);
+}
+
+.glow-panel-hover:hover::before,
+.glow-panel-active::before {
+  opacity: 1;
+  animation: rotateGlow 6s linear infinite;
+}
+
+@keyframes rotateGlow {
+  to {
+    --glow-angle: 360deg;
+  }
+}
+
+/* Dynamic Phase Glow States for Decision Hero */
+.hero-phase-log {
+  border-color: rgba(16, 185, 129, 0.38) !important;
+  box-shadow: 0 16px 40px -18px rgba(16, 185, 129, 0.35);
+}
+
+.hero-phase-stationary {
+  border-color: rgba(245, 158, 11, 0.45) !important;
+  box-shadow: 0 16px 40px -18px rgba(245, 158, 11, 0.35);
+}
+
+.hero-phase-death {
+  border-color: rgba(251, 113, 133, 0.48) !important;
+  box-shadow: 0 16px 40px -18px rgba(251, 113, 133, 0.35);
+}
+
+.hero-phase-lag {
+  border-color: rgba(59, 130, 246, 0.38) !important;
+  box-shadow: 0 16px 40px -18px rgba(59, 130, 246, 0.3);
 }
 
 /* Custom Scrollbar */
@@ -87,108 +153,152 @@ body {
 }
 
 ::-webkit-scrollbar-track {
-  background: var(--bg-primary);
+  background: var(--bg-canvas);
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.15);
-  border-radius: 4px;
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 9999px;
 }
 
-/* Pulse Animations */
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(6, 182, 212, 0.55);
+}
+
 @keyframes pulseGlow {
-  0%, 100% { opacity: 0.8; transform: scale(1); }
-  50% { opacity: 1; transform: scale(1.05); }
+  0%, 100% { opacity: 0.75; transform: scale(1); }
+  50% { opacity: 1; transform: scale(1.15); }
 }
 
 .live-pulse {
   animation: pulseGlow 2s infinite ease-in-out;
 }
 
-/* Badge phase color classes */
+/* Semantic Phase Badges */
 .badge-stationary {
-  background: rgba(245, 158, 11, 0.15);
+  background: rgba(245, 158, 11, 0.14);
   color: #fbbf24;
-  border: 1px solid rgba(245, 158, 11, 0.4);
-  box-shadow: 0 0 15px rgba(245, 158, 11, 0.2);
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  box-shadow: 0 0 16px rgba(245, 158, 11, 0.18);
 }
 
 .badge-log {
-  background: rgba(16, 185, 129, 0.15);
+  background: rgba(16, 185, 129, 0.14);
   color: #34d399;
-  border: 1px solid rgba(16, 185, 129, 0.4);
-  box-shadow: 0 0 15px rgba(16, 185, 129, 0.2);
+  border: 1px solid rgba(16, 185, 129, 0.42);
+  box-shadow: 0 0 16px rgba(16, 185, 129, 0.18);
 }
 
 .badge-lag {
-  background: rgba(59, 130, 246, 0.15);
+  background: rgba(59, 130, 246, 0.14);
   color: #60a5fa;
-  border: 1px solid rgba(59, 130, 246, 0.4);
-  box-shadow: 0 0 15px rgba(59, 130, 246, 0.2);
+  border: 1px solid rgba(59, 130, 246, 0.42);
+  box-shadow: 0 0 16px rgba(59, 130, 246, 0.16);
 }
 
 .badge-death {
-  background: rgba(239, 68, 68, 0.15);
-  color: #f87171;
-  border: 1px solid rgba(239, 68, 68, 0.4);
-  box-shadow: 0 0 15px rgba(239, 68, 68, 0.2);
+  background: rgba(251, 113, 133, 0.14);
+  color: #fb7185;
+  border: 1px solid rgba(251, 113, 133, 0.42);
+  box-shadow: 0 0 16px rgba(251, 113, 133, 0.2);
 }
 
-/* Chart Canvas Wrapper */
+.badge-unknown {
+  background: rgba(148, 163, 184, 0.12);
+  color: #94a3b8;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+}
+
+/* Responsive Chart Canvas Containers (Mobile-Safe!) */
 .chart-container {
   position: relative;
   width: 100%;
-  height: 320px;
+  height: 250px;
 }
 
-/* Horizontal Timeline Scroll Wrapper */
+@media (min-width: 640px) {
+  .chart-container {
+    height: 310px;
+  }
+}
+
 .chart-scroll-wrapper {
   position: relative;
   width: 100%;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: thin;
-  scrollbar-color: rgba(6, 182, 212, 0.5) rgba(15, 23, 42, 0.7);
+  scrollbar-color: rgba(6, 182, 212, 0.45) rgba(15, 23, 42, 0.6);
   -webkit-overflow-scrolling: touch;
-}
-
-.chart-scroll-wrapper::-webkit-scrollbar {
-  height: 7px;
-}
-
-.chart-scroll-wrapper::-webkit-scrollbar-track {
-  background: rgba(15, 23, 42, 0.7);
-  border-radius: 9999px;
-}
-
-.chart-scroll-wrapper::-webkit-scrollbar-thumb {
-  background: linear-gradient(90deg, #10b981, #06b6d4);
-  border-radius: 9999px;
-}
-
-.chart-scroll-wrapper::-webkit-scrollbar-thumb:hover {
-  background: #06b6d4;
 }
 
 .chart-inner-canvas {
   position: relative;
-  height: 320px;
+  height: 250px;
+  width: 100%;
   min-width: 100%;
   transition: min-width 0.25s ease;
 }
 
-/* Stock Market Timeline Button Active State */
-.timeline-res-btn.active {
-  background: rgba(6, 182, 212, 0.25);
-  color: #38bdf8;
-  border-color: rgba(6, 182, 212, 0.5);
-  box-shadow: 0 0 10px rgba(6, 182, 212, 0.25);
-  font-weight: 700;
+@media (min-width: 640px) {
+  .chart-inner-canvas {
+    height: 310px;
+  }
 }
 
-/* Modal styling */
+/* Timeline Window / Zoom Buttons */
+.timeline-res-btn {
+  transition: all 0.2s ease;
+}
+
+.timeline-res-btn.active {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.24), rgba(6, 182, 212, 0.24));
+  color: #67e8f9;
+  border-color: rgba(34, 211, 238, 0.5);
+  box-shadow: 0 0 12px rgba(6, 182, 212, 0.22);
+  font-weight: 600;
+}
+
+/* Modal Backdrop & Enter Animation */
 .modal-backdrop {
-  background: rgba(5, 8, 15, 0.8);
+  background: rgba(3, 7, 12, 0.84);
   backdrop-filter: blur(8px);
 }
 
+@keyframes modalPop {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.modal-content-animate {
+  animation: modalPop 0.22s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* Toast Notification Stack */
+@keyframes slideInToast {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.toast-enter {
+  animation: slideInToast 0.24s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .glow-panel::before,
+  .live-pulse {
+    animation: none !important;
+  }
+}

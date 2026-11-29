@@ -1,21 +1,88 @@
 /**
  * Bioprocess Landing Page Controller
- * Powers interactive culture scrubber, scrollytelling steps, and micro-interactions
+ * Powers mobile drawer navigation, scroll reveal animations, interactive
+ * culture scrubber with derivative readout, and scrollytelling curve sync.
  */
 
 document.addEventListener('DOMContentLoaded', () => {
+  initMobileNav();
+  initRevealAnimations();
   initCultureScrubber();
   initScrollytelling();
   initSmoothScroll();
 });
 
 // -------------------------------------------------------------
-// 1. INTERACTIVE BIOPROCESS SCRUBBER SANDBOX
+// 1. RESPONSIVE MOBILE NAVIGATION DRAWER
 // -------------------------------------------------------------
+function initMobileNav() {
+  const menuBtn = document.getElementById('mobileMenuBtn');
+  const drawer = document.getElementById('mobileMenuDrawer');
+  if (!menuBtn || !drawer) return;
+
+  const setDrawerOpen = (isOpen) => {
+    drawer.classList.toggle('hidden', !isOpen);
+    menuBtn.setAttribute('aria-expanded', String(isOpen));
+  };
+
+  menuBtn.addEventListener('click', () => {
+    const isCurrentlyHidden = drawer.classList.contains('hidden');
+    setDrawerOpen(isCurrentlyHidden);
+  });
+
+  drawer.querySelectorAll('.mobile-nav-link').forEach((link) => {
+    link.addEventListener('click', () => setDrawerOpen(false));
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') setDrawerOpen(false);
+  });
+}
+
+// -------------------------------------------------------------
+// 2. SMOOTH SCROLL REVEAL OBSERVER
+// -------------------------------------------------------------
+function initRevealAnimations() {
+  const els = document.querySelectorAll('.reveal-up');
+  if (!els.length) return;
+
+  if (typeof IntersectionObserver === 'undefined') {
+    els.forEach((el) => el.classList.add('is-visible'));
+    return;
+  }
+
+  const observer = new IntersectionObserver(
+    (entries, obs) => {
+      entries.forEach((entry) => {
+        if (entry.isIntersecting) {
+          entry.target.classList.add('is-visible');
+          obs.unobserve(entry.target);
+        }
+      });
+    },
+    { threshold: 0.08, rootMargin: '0px 0px -30px 0px' }
+  );
+
+  els.forEach((el) => observer.observe(el));
+}
+
+// -------------------------------------------------------------
+// 3. INTERACTIVE BIOPROCESS SCRUBBER SANDBOX
+// -------------------------------------------------------------
+function formatScrubberElapsed(tHr) {
+  const totalMins = Math.round(tHr * 60);
+  if (totalMins === 0) return '0m';
+  if (totalMins < 60) return `${totalMins}m`;
+  const hrs = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  return mins > 0 ? `${hrs}h ${mins}m` : `${hrs}h`;
+}
+
 function initCultureScrubber() {
   const slider = document.getElementById('scrubberSlider');
   const timeDisplay = document.getElementById('scrubberTimeDisplay');
   const turbDisplay = document.getElementById('scrubberTurbDisplay');
+  const rateDisplay = document.getElementById('scrubberRateDisplay');
   const tempDisplay = document.getElementById('scrubberTempDisplay');
   const phDisplay = document.getElementById('scrubberPhDisplay');
   const gasDisplay = document.getElementById('scrubberGasDisplay');
@@ -26,123 +93,161 @@ function initCultureScrubber() {
   if (!slider) return;
 
   function updateScrubber(tHr) {
-    if (timeDisplay) timeDisplay.innerText = `${tHr.toFixed(1)} Hours`;
+    if (timeDisplay) timeDisplay.textContent = formatScrubberElapsed(tHr);
 
-    // Biological growth math (Sigmoidal parameters)
-    const K = 795.0;   // Carrying capacity
-    const N0 = 105.0;  // Baseline turbidity
-    const r = 0.85;    // Growth rate
-    const t0 = 4.2;    // Inflection point (hours)
+    const K = 795.0;
+    const N0 = 105.0;
+    const r = 0.85;
+    const t0 = 4.2;
 
-    // 1. Turbidity
-    let turbidity = N0 + (K - N0) / (1.0 + Math.exp(-r * (tHr - t0)));
+    const expTerm = Math.exp(-r * (tHr - t0));
+    const logistic = N0 + (K - N0) / (1.0 + expTerm);
+    let turbidity = logistic;
+    let dNdt = (r * (K - N0) * expTerm) / Math.pow(1.0 + expTerm, 2);
+
     if (tHr > 9.5) {
-      turbidity -= (tHr - 9.5) * 35.0; // Decline in death phase
+      turbidity -= (tHr - 9.5) * 35.0;
+      dNdt = -35.0;
     }
     turbidity = Math.max(N0, Math.round(turbidity * 10) / 10);
+    dNdt = Math.round(dNdt * 10) / 10;
 
-    // 2. Temperature
-    const tempBoost = tHr < 8.0 ? 0.4 * (1.0 / (1.0 + Math.exp(-r * (tHr - t0)))) : 0.0;
+    const tempBoost = tHr < 8.0 ? 0.4 * (1.0 / (1.0 + expTerm)) : 0.0;
     const temp = Math.round((30.1 + tempBoost) * 10) / 10;
 
-    // 3. pH (Drops from 7.10 down to 5.45)
     const growthFrac = Math.min(1.0, Math.max(0.0, (turbidity - N0) / (K - N0)));
-    const ph = Math.round((7.10 - (1.65 * growthFrac)) * 100) / 100;
+    const ph = Math.round((7.10 - 1.65 * growthFrac) * 100) / 100;
 
-    // 4. Headspace Gas (Surges from 420 to 2900 PPM)
-    let gas = 420.0 + (2500.0 * growthFrac);
+    let gas = 420.0 + 2500.0 * growthFrac;
     if (tHr > 9.5) {
       gas -= (tHr - 9.5) * 200.0;
     }
     gas = Math.round(Math.max(400.0, gas));
 
-    // Update displays
-    if (turbDisplay) turbDisplay.innerText = `${turbidity.toFixed(1)} NTU`;
-    if (tempDisplay) tempDisplay.innerText = `${temp.toFixed(1)} °C`;
-    if (phDisplay) phDisplay.innerText = `${ph.toFixed(2)}`;
-    if (gasDisplay) gasDisplay.innerText = `${gas} PPM`;
+    if (turbDisplay) turbDisplay.textContent = `${turbidity.toFixed(1)} NTU`;
+    if (rateDisplay) {
+      const sign = dNdt > 0 ? '+' : '';
+      rateDisplay.textContent = `${sign}${dNdt.toFixed(1)}/hr`;
+    }
+    if (tempDisplay) tempDisplay.textContent = `${temp.toFixed(1)} °C`;
+    if (phDisplay) phDisplay.textContent = `${ph.toFixed(2)}`;
+    if (gasDisplay) gasDisplay.textContent = `${gas} PPM`;
 
-    // 5. Phase determination & UI styling
     let phaseText = '';
     let phaseClass = '';
     let recoText = '';
 
     if (tHr < 2.0) {
-      phaseText = 'LAG PHASE';
+      phaseText = 'Lag Phase';
       phaseClass = 'badge-lag';
-      recoText = 'Microorganisms adjusting to nutrient medium. Cell division minimal; enzyme induction in progress.';
+      recoText = 'Cells synthesize metabolic enzymes in fresh medium while optical density and CO2 stay near baseline.';
       if (flaskLiquid) {
-        flaskLiquid.style.background = 'linear-gradient(180deg, rgba(234, 179, 8, 0.25) 0%, rgba(202, 138, 4, 0.45) 100%)';
+        flaskLiquid.style.background = 'linear-gradient(180deg, rgba(59, 130, 246, 0.25) 0%, rgba(29, 78, 216, 0.45) 100%)';
         flaskLiquid.style.filter = 'blur(0px)';
       }
     } else if (tHr < 7.5) {
-      phaseText = 'LOG (EXPONENTIAL)';
+      phaseText = 'Log (Exponential)';
       phaseClass = 'badge-log';
-      recoText = 'Rapid binary fission active. Turbidity & CO₂ production soaring. Maintain aeration and incubation temperature.';
+      recoText = 'Exponential cell division active. Turbidity and headspace CO2 rise sharply while medium pH declines.';
       if (flaskLiquid) {
-        flaskLiquid.style.background = 'linear-gradient(180deg, rgba(16, 185, 129, 0.4) 0%, rgba(13, 148, 136, 0.7) 100%)';
+        flaskLiquid.style.background = 'linear-gradient(180deg, rgba(16, 185, 129, 0.42) 0%, rgba(13, 148, 136, 0.72) 100%)';
         flaskLiquid.style.filter = 'blur(1px)';
       }
     } else if (tHr <= 9.3) {
-      phaseText = 'STATIONARY (PEAK)';
+      phaseText = 'Stationary (Harvest Window)';
       phaseClass = 'badge-stationary';
-      recoText = '⚠️ OPTIMAL HARVEST WINDOW! Maximum biomass carrying capacity reached. First derivative dN/dt → 0. Harvest now!';
+      recoText = 'Optimal harvest window reached. Net growth rate approaches zero (dN/dt near 0) at peak biomass.';
       if (flaskLiquid) {
-        flaskLiquid.style.background = 'linear-gradient(180deg, rgba(245, 158, 11, 0.6) 0%, rgba(217, 119, 6, 0.85) 100%)';
+        flaskLiquid.style.background = 'linear-gradient(180deg, rgba(245, 158, 11, 0.56) 0%, rgba(217, 119, 6, 0.82) 100%)';
         flaskLiquid.style.filter = 'blur(2px)';
       }
     } else {
-      phaseText = 'DEATH / DECLINE';
+      phaseText = 'Death / Decline';
       phaseClass = 'badge-death';
-      recoText = 'Substrates depleted. Toxic metabolite accumulation causes cell lysis. Harvest immediately or dump batch.';
+      recoText = 'Nutrient depletion and acid accumulation trigger cell lysis. Harvest earlier next batch to avoid yield loss.';
       if (flaskLiquid) {
-        flaskLiquid.style.background = 'linear-gradient(180deg, rgba(239, 68, 68, 0.5) 0%, rgba(185, 28, 28, 0.8) 100%)';
+        flaskLiquid.style.background = 'linear-gradient(180deg, rgba(244, 63, 94, 0.48) 0%, rgba(185, 28, 28, 0.78) 100%)';
         flaskLiquid.style.filter = 'blur(1.5px)';
       }
     }
 
     if (phasePill) {
-      phasePill.innerText = phaseText;
-      phasePill.className = `px-3 py-1 rounded-full text-xs font-bold uppercase tracking-wider ${phaseClass}`;
+      phasePill.textContent = phaseText;
+      phasePill.className = `px-3 py-1 rounded-full text-xs font-semibold ${phaseClass}`;
     }
-    if (recoDisplay) {
-      recoDisplay.innerText = recoText;
-    }
+    if (recoDisplay) recoDisplay.textContent = recoText;
   }
 
   slider.addEventListener('input', (e) => {
     const val = parseFloat(e.target.value);
-    updateScrubber(val);
+    updateScrubber(Number.isNaN(val) ? 4.5 : val);
   });
 
-  // Initial trigger at 4.5 hours (mid log)
-  updateScrubber(4.5);
+  updateScrubber(parseFloat(slider.value) || 4.5);
 }
 
 // -------------------------------------------------------------
-// 2. SCROLLYTELLING INTERSECTION OBSERVER
+// 4. SCROLLYTELLING WITH DYNAMIC SVG CURVE MARKER
 // -------------------------------------------------------------
 function initScrollytelling() {
   const steps = document.querySelectorAll('.step-card');
   if (!steps || steps.length === 0) return;
 
-  const observer = new IntersectionObserver(
-    (entries) => {
-      entries.forEach((entry) => {
-        if (entry.isIntersecting) {
-          steps.forEach((s) => s.classList.remove('active-step'));
-          entry.target.classList.add('active-step');
-        }
-      });
-    },
-    { threshold: 0.6 }
-  );
+  const marker = document.getElementById('svgPhaseMarker');
+  const halo = document.getElementById('svgPhaseHalo');
+  const phaseTag = document.getElementById('svgActivePhaseTag');
 
-  steps.forEach((step) => observer.observe(step));
+  const phaseMeta = {
+    '1': { cx: 52, cy: 132, color: '#3b82f6', textClass: 'text-xs font-medium text-blue-400', label: 'Phase 1: Lag Adaptation' },
+    '2': { cx: 148, cy: 84, color: '#10b981', textClass: 'text-xs font-medium text-emerald-400', label: 'Phase 2: Exponential Log Surge' },
+    '3': { cx: 246, cy: 32, color: '#f59e0b', textClass: 'text-xs font-medium text-amber-400', label: 'Phase 3: Stationary Peak & Harvest Window' },
+    '4': { cx: 316, cy: 48, color: '#fb7185', textClass: 'text-xs font-medium text-rose-400', label: 'Phase 4: Decline & Cell Lysis' }
+  };
+
+  const activateStep = (card) => {
+    steps.forEach((s) => s.classList.remove('active-step'));
+    card.classList.add('active-step');
+
+    const stepId = card.dataset.step || '1';
+    const meta = phaseMeta[stepId] || phaseMeta['1'];
+
+    if (marker) {
+      marker.setAttribute('cx', String(meta.cx));
+      marker.setAttribute('cy', String(meta.cy));
+      marker.setAttribute('fill', meta.color);
+    }
+    if (halo) {
+      halo.setAttribute('cx', String(meta.cx));
+      halo.setAttribute('cy', String(meta.cy));
+      halo.setAttribute('stroke', meta.color);
+    }
+    if (phaseTag) {
+      phaseTag.textContent = meta.label;
+      phaseTag.className = meta.textClass;
+    }
+  };
+
+  steps.forEach((step) => {
+    step.addEventListener('click', () => activateStep(step));
+  });
+
+  if (typeof IntersectionObserver !== 'undefined') {
+    const observer = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) {
+            activateStep(entry.target);
+          }
+        });
+      },
+      { threshold: 0.55 }
+    );
+    steps.forEach((step) => observer.observe(step));
+  }
 }
 
 // -------------------------------------------------------------
-// 3. SMOOTH SCROLL FOR IN-PAGE ANCHORS
+// 5. SMOOTH SCROLL FOR IN-PAGE ANCHORS
 // -------------------------------------------------------------
 function initSmoothScroll() {
   document.querySelectorAll('a[href^="#"]').forEach((anchor) => {
@@ -158,4 +263,3 @@ function initSmoothScroll() {
     });
   });
 }
-

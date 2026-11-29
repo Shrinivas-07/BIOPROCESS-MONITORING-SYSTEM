@@ -1,529 +1,683 @@
 /**
- * Bioprocess Charts Manager (Chart.js 4.x)
- * Features:
- *  - Stock Market Timeline Resolution Selector (1m, 5m, 15m, 20m, 30m, 1h, All)
- *  - Horizontal Chart Panning & Scrubbing
- *  - 12-Hour Format (AM/PM) + Hours & Minutes Elapsed Visuals
- *  - Synchronized Tooltips for Turbidity, Temp, pH, and Off-Gas
+ * Chart.js Visualization Manager
+ * Redefined elapsed-time linear graphs (min / hour X-axis, zero clock timestamp clutter).
+ * Smooth area gradients, adaptive Y-axis bounds to reveal rises/falls, and mobile-safe layout.
  */
 
-let growthChart = null;
-let derivativeChart = null;
-let envChart = null;
-
-let cachedHistoryData = [];
-let cachedPredictionData = null;
-let cachedBatchMeta = null;
-let activeResolution = 'all';
-
 const ChartsManager = {
+  growthChart: null,
+  derivativeChart: null,
+  envChart: null,
+
+  // Active time window in minutes ('all' or numeric string e.g. '5', '15', '30', '60', '180', '360')
+  currentWindow: 'all',
+
+  lastHistory: [],
+  lastPrediction: null,
+  lastBatch: null,
+
+  /**
+   * Parse ISO timestamp safely to epoch ms, handling offsetless strings as UTC.
+   */
+  parseTimestampMs(ts) {
+    if (!ts) return NaN;
+    const str = String(ts).trim();
+    const hasTz = /(Z|[+-]\d{2}:\d{2}|[+-]\d{4})$/i.test(str);
+    const normalized = hasTz ? str : `${str}Z`;
+    const ms = Date.parse(normalized);
+    return Number.isNaN(ms) ? Date.parse(str) : ms;
+  },
+
+  /**
+   * Format elapsed minutes into clean min/hour X-axis labels (zero clock strings).
+   * Examples: 0 -> "0m", 0.5 -> "30s", 15 -> "15m", 60 -> "1h", 90 -> "1h 30m"
+   */
+  formatElapsedLabel(minutes) {
+    if (minutes === null || minutes === undefined || Number.isNaN(minutes)) return '';
+    const clamped = Math.max(0, Number(minutes));
+    if (clamped === 0) return '0m';
+    if (clamped < 1) {
+      const secs = Math.round(clamped * 60);
+      return secs > 0 ? `${secs}s` : '0m';
+    }
+    const roundedMin = Math.round(clamped);
+    if (roundedMin < 60) {
+      return `${roundedMin}m`;
+    }
+    const hrs = Math.floor(roundedMin / 60);
+    const mins = roundedMin % 60;
+    return mins > 0 ? `${hrs}h ${mins}m` : `${hrs}h`;
+  },
+
+  /**
+   * Detailed duration label for tooltips & banners (e.g. "42m 18s" or "2h 14m").
+   */
+  formatElapsedDetailed(minutes) {
+    if (minutes === null || minutes === undefined || Number.isNaN(minutes)) return '0m';
+    const totalSeconds = Math.max(0, Math.round(minutes * 60));
+    if (totalSeconds < 60) return `${totalSeconds}s`;
+    const totalMins = Math.floor(totalSeconds / 60);
+    const secs = totalSeconds % 60;
+    if (totalMins < 60) {
+      return secs > 0 && totalMins < 10 ? `${totalMins}m ${secs}s` : `${totalMins}m`;
+    }
+    const hrs = Math.floor(totalMins / 60);
+    const mins = totalMins % 60;
+    return mins > 0 ? `${hrs}h ${mins}m` : `${hrs}h`;
+  },
+
+  formatClockTooltip(ms) {
+    if (!ms || Number.isNaN(ms)) return '';
+    return new Date(ms).toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: true
+    });
+  },
+
+  buildVerticalGradient(ctx, topColor, bottomColor) {
+    const gradient = ctx.createLinearGradient(0, 0, 0, 300);
+    gradient.addColorStop(0, topColor);
+    gradient.addColorStop(1, bottomColor);
+    return gradient;
+  },
+
+  getXTickLimit() {
+    return typeof window !== 'undefined' && window.innerWidth < 640 ? 5 : 8;
+  },
+
   initCharts() {
-    this.initGrowthChart();
-    this.initDerivativeChart();
-    this.initEnvChart();
-    this.setupTimelineControls();
-  },
-
-  // -------------------------------------------------------------
-  // STOCK MARKET TIMELINE & HORIZONTAL SCROLL CONTROLS
-  // -------------------------------------------------------------
-  setupTimelineControls() {
-    // Resolution selector buttons (1m, 5m, 15m, 20m, 30m, 1h, All)
-    const btnContainer = document.getElementById('chartTimelineButtons');
-    if (btnContainer) {
-      btnContainer.querySelectorAll('.timeline-res-btn').forEach(btn => {
-        btn.addEventListener('click', (e) => {
-          btnContainer.querySelectorAll('.timeline-res-btn').forEach(b => b.classList.remove('active'));
-          e.currentTarget.classList.add('active');
-          activeResolution = e.currentTarget.dataset.resolution || 'all';
-          this.applyResolutionAndReRender();
-        });
-      });
+    if (typeof Chart !== 'undefined') {
+      Chart.defaults.font.family = "'Plus Jakarta Sans', 'Inter', system-ui, sans-serif";
+      Chart.defaults.color = '#94a3b8';
     }
 
-    // Horizontal Scroll Buttons
-    const leftBtn = document.getElementById('chartScrollLeftBtn');
-    const rightBtn = document.getElementById('chartScrollRightBtn');
-    const resetBtn = document.getElementById('chartScrollResetBtn');
-    const gWrapper = document.getElementById('growthChartScrollWrapper');
-    const eWrapper = document.getElementById('envChartScrollWrapper');
+    const commonInteraction = {
+      mode: 'nearest',
+      axis: 'x',
+      intersect: false
+    };
 
-    if (leftBtn) {
-      leftBtn.addEventListener('click', () => {
-        if (gWrapper) gWrapper.scrollBy({ left: -350, behavior: 'smooth' });
-        if (eWrapper) eWrapper.scrollBy({ left: -350, behavior: 'smooth' });
-      });
-    }
-
-    if (rightBtn) {
-      rightBtn.addEventListener('click', () => {
-        if (gWrapper) gWrapper.scrollBy({ left: 350, behavior: 'smooth' });
-        if (eWrapper) eWrapper.scrollBy({ left: 350, behavior: 'smooth' });
-      });
-    }
-
-    if (resetBtn) {
-      resetBtn.addEventListener('click', () => {
-        if (gWrapper) gWrapper.scrollTo({ left: gWrapper.scrollWidth, behavior: 'smooth' });
-        if (eWrapper) eWrapper.scrollTo({ left: eWrapper.scrollWidth, behavior: 'smooth' });
-      });
-    }
-  },
-
-  // Downsample or bin readings according to chosen timeline resolution
-  filterDataByResolution(data, resolution) {
-    if (!data || data.length <= 2 || resolution === 'all') {
-      return data;
-    }
-
-    const intervalMinutes = {
-      '1m': 1,
-      '5m': 5,
-      '15m': 15,
-      '20m': 20,
-      '30m': 30,
-      '1h': 60
-    }[resolution];
-
-    if (!intervalMinutes) return data;
-
-    const intervalMs = intervalMinutes * 60 * 1000;
-    const filtered = [data[0]];
-    let lastTime = new Date(data[0].created_at).getTime();
-
-    for (let i = 1; i < data.length - 1; i++) {
-      const curTime = new Date(data[i].created_at).getTime();
-      if (curTime - lastTime >= intervalMs) {
-        filtered.push(data[i]);
-        lastTime = curTime;
-      }
-    }
-
-    // Always include the latest point
-    filtered.push(data[data.length - 1]);
-    return filtered;
-  },
-
-  applyResolutionAndReRender() {
-    if (!cachedHistoryData || cachedHistoryData.length === 0) return;
-    const filtered = this.filterDataByResolution(cachedHistoryData, activeResolution);
-    this.renderChartsData(filtered, cachedPredictionData, cachedBatchMeta);
-  },
-
-  // -------------------------------------------------------------
-  // 1. PRIMARY GROWTH CURVE (TURBIDITY & PREDICTED SIGMOID)
-  // -------------------------------------------------------------
-  initGrowthChart() {
-    const ctx = document.getElementById('growthChartCanvas');
-    if (!ctx) return;
-
-    growthChart = new Chart(ctx, {
-      type: 'line',
-      data: {
-        labels: [],
-        datasets: [
-          {
-            label: 'Measured Turbidity (OD/NTU)',
-            data: [],
-            borderColor: '#10b981',
-            backgroundColor: 'rgba(16, 185, 129, 0.12)',
-            borderWidth: 2.5,
-            fill: true,
-            tension: 0.3,
-            pointRadius: 3.5,
-            pointHoverRadius: 6,
-            pointBackgroundColor: '#10b981'
-          },
-          {
-            label: 'Projected Model Curve (Logistic)',
-            data: [],
-            borderColor: '#06b6d4',
-            borderWidth: 2,
-            borderDash: [6, 4],
-            fill: false,
-            tension: 0.35,
-            pointRadius: 2,
-            pointBackgroundColor: '#06b6d4'
-          }
-        ]
+    const makeLinearXAxis = () => ({
+      type: 'linear',
+      grid: {
+        color: 'rgba(148, 163, 184, 0.11)',
+        drawTicks: false
       },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        interaction: { mode: 'index', intersect: false },
-        plugins: {
-          legend: {
-            position: 'top',
-            labels: { color: '#9ca3af', font: { family: 'Plus Jakarta Sans', size: 12 } }
-          },
-          tooltip: {
-            backgroundColor: 'rgba(15, 23, 42, 0.96)',
-            titleColor: '#38bdf8',
-            bodyColor: '#e5e7eb',
-            borderColor: 'rgba(255, 255, 255, 0.12)',
-            borderWidth: 1,
-            padding: 12,
-            callbacks: {
-              title: (items) => {
-                if (!items || !items[0]) return '';
-                const idx = items[0].dataIndex;
-                const pt = items[0].chart._filteredPoints?.[idx];
-                if (pt && pt.created_at) {
-                  const d = new Date(pt.created_at);
-                  const time12 = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true });
-                  const base = new Date(items[0].chart._baseTime).getTime();
-                  const diffMin = Math.max(0, Math.round((d.getTime() - base) / 60000));
-                  const h = Math.floor(diffMin / 60);
-                  const m = diffMin % 60;
-                  const dur = h > 0 ? `${h}h ${m}m` : `${m} min`;
-                  return `🕒 ${time12} (Runtime: ${dur})`;
-                }
-                return items[0].label;
+      border: { display: false },
+      ticks: {
+        maxTicksLimit: this.getXTickLimit(),
+        maxRotation: 0,
+        minRotation: 0,
+        padding: 8,
+        font: {
+          family: "'IBM Plex Mono', monospace",
+          size: 10.5,
+          weight: '500'
+        },
+        color: '#94a3b8',
+        callback: (val) => this.formatElapsedLabel(val)
+      }
+    });
+
+    // 1. Optical Turbidity & Logistic Forecast Chart
+    const growthEl = document.getElementById('growthChartCanvas');
+    if (growthEl) {
+      const ctxGrowth = growthEl.getContext('2d');
+      const turbidityGradient = this.buildVerticalGradient(
+        ctxGrowth,
+        'rgba(16, 185, 129, 0.34)',
+        'rgba(16, 185, 129, 0.01)'
+      );
+
+      this.growthChart = new Chart(ctxGrowth, {
+        type: 'line',
+        data: {
+          datasets: [
+            {
+              label: 'Optical Turbidity (NTU)',
+              data: [],
+              borderColor: '#10b981',
+              backgroundColor: turbidityGradient,
+              borderWidth: 2.6,
+              pointRadius: (ctx) => {
+                const len = ctx.dataset?.data?.length || 0;
+                return len <= 8 ? 3.5 : 0;
               },
-              label: (item) => {
-                const val = typeof item.parsed.y === 'number' ? item.parsed.y.toFixed(1) : item.parsed.y;
-                return ` ${item.dataset.label}: ${val} NTU`;
-              }
-            }
-          }
-        },
-        scales: {
-          x: {
-            grid: { color: 'rgba(255, 255, 255, 0.05)' },
-            ticks: {
-              color: '#9ca3af',
-              font: { size: 11, family: 'JetBrains Mono' },
-              maxRotation: 0,
-              autoSkip: true,
-              maxTicksLimit: 12
+              pointHoverRadius: 5,
+              pointBackgroundColor: '#10b981',
+              pointBorderColor: '#050a0f',
+              pointBorderWidth: 1.5,
+              fill: true,
+              cubicInterpolationMode: 'monotone',
+              tension: 0.35
             },
-            title: { display: true, text: 'Reaction Time (12-Hour IST / Elapsed)', color: '#9ca3af' }
-          },
-          y: {
-            grid: { color: 'rgba(255, 255, 255, 0.05)' },
-            ticks: { color: '#9ca3af' },
-            title: { display: true, text: 'Turbidity (NTU)', color: '#9ca3af' },
-            suggestedMin: 80,
-            suggestedMax: 850
-          }
-        }
-      }
-    });
-  },
-
-  // -------------------------------------------------------------
-  // 2. FIRST DERIVATIVE CHART: GROWTH RATE (dN/dt)
-  // -------------------------------------------------------------
-  initDerivativeChart() {
-    const ctx = document.getElementById('derivativeChartCanvas');
-    if (!ctx) return;
-
-    derivativeChart = new Chart(ctx, {
-      type: 'line',
-      data: {
-        labels: [],
-        datasets: [
-          {
-            label: 'Growth Rate (Δ Turbidity / Δ t)',
-            data: [],
-            borderColor: '#f59e0b',
-            backgroundColor: 'rgba(245, 158, 11, 0.12)',
-            borderWidth: 2,
-            fill: true,
-            tension: 0.3,
-            pointRadius: 2.5,
-            pointBackgroundColor: '#f59e0b'
-          }
-        ]
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        plugins: {
-          legend: {
-            labels: { color: '#9ca3af', font: { family: 'Plus Jakarta Sans', size: 12 } }
-          },
-          tooltip: {
-            backgroundColor: 'rgba(15, 23, 42, 0.96)',
-            borderColor: 'rgba(255, 255, 255, 0.12)',
-            borderWidth: 1,
-            callbacks: {
-              label: (item) => ` Speed: ${item.parsed.y.toFixed(1)} NTU/hr`
+            {
+              label: 'Logistic Projection (NTU)',
+              data: [],
+              borderColor: '#22d3ee',
+              borderDash: [5, 4],
+              borderWidth: 2,
+              pointRadius: 0,
+              pointHoverRadius: 4,
+              fill: false,
+              cubicInterpolationMode: 'monotone',
+              tension: 0.38
             }
-          }
+          ]
         },
-        scales: {
-          x: {
-            grid: { color: 'rgba(255, 255, 255, 0.05)' },
-            ticks: { color: '#9ca3af', maxTicksLimit: 6 },
-            title: { display: true, text: 'Time', color: '#9ca3af' }
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          animation: { duration: 360, easing: 'easeOutQuart' },
+          interaction: commonInteraction,
+          plugins: {
+            legend: { display: false },
+            tooltip: {
+              backgroundColor: 'rgba(8, 16, 26, 0.96)',
+              titleColor: '#f8fafc',
+              bodyColor: '#e2e8f0',
+              borderColor: 'rgba(16, 185, 129, 0.45)',
+              borderWidth: 1,
+              padding: 10,
+              cornerRadius: 8,
+              titleFont: { family: "'IBM Plex Mono', monospace", size: 11, weight: '600' },
+              bodyFont: { family: "'Plus Jakarta Sans', sans-serif", size: 12 },
+              callbacks: {
+                title: (items) => {
+                  if (!items.length) return '';
+                  const pt = items[0].raw;
+                  const elapsed = `Elapsed: ${this.formatElapsedDetailed(pt.x)}`;
+                  return pt.clock ? `${elapsed}  (${pt.clock})` : elapsed;
+                },
+                label: (ctx) => `${ctx.dataset.label}: ${Number(ctx.parsed.y).toFixed(1)} NTU`
+              }
+            }
           },
-          y: {
-            grid: { color: 'rgba(255, 255, 255, 0.05)' },
-            ticks: { color: '#9ca3af' },
-            title: { display: true, text: 'Rate (NTU / hr)', color: '#9ca3af' }
-          }
-        }
-      }
-    });
-  },
-
-  // -------------------------------------------------------------
-  // 3. ENVIRONMENTAL & OFF-GAS CHART
-  // -------------------------------------------------------------
-  initEnvChart() {
-    const ctx = document.getElementById('envChartCanvas');
-    if (!ctx) return;
-
-    envChart = new Chart(ctx, {
-      type: 'line',
-      data: {
-        labels: [],
-        datasets: [
-          {
-            label: 'Temperature (°C)',
-            data: [],
-            borderColor: '#f97316',
-            borderWidth: 2,
-            yAxisID: 'yTemp',
-            tension: 0.25,
-            pointRadius: 2.5
-          },
-          {
-            label: 'pH Level',
-            data: [],
-            borderColor: '#8b5cf6',
-            borderWidth: 2,
-            yAxisID: 'yPH',
-            tension: 0.25,
-            pointRadius: 2.5
-          },
-          {
-            label: 'Off-Gas / CO₂ (PPM)',
-            data: [],
-            borderColor: '#06b6d4',
-            backgroundColor: 'rgba(6, 182, 212, 0.06)',
-            borderWidth: 2,
-            borderDash: [4, 3],
-            yAxisID: 'yGas',
-            tension: 0.25,
-            pointRadius: 2.5
-          }
-        ]
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        interaction: { mode: 'index', intersect: false },
-        plugins: {
-          legend: {
-            labels: { color: '#9ca3af', font: { family: 'Plus Jakarta Sans', size: 12 } }
-          },
-          tooltip: {
-            backgroundColor: 'rgba(15, 23, 42, 0.96)',
-            titleColor: '#38bdf8',
-            borderColor: 'rgba(255, 255, 255, 0.12)',
-            borderWidth: 1,
-            padding: 12,
-            callbacks: {
-              title: (items) => {
-                if (!items || !items[0]) return '';
-                const idx = items[0].dataIndex;
-                const pt = items[0].chart._filteredPoints?.[idx];
-                if (pt && pt.created_at) {
-                  const d = new Date(pt.created_at);
-                  const time12 = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true });
-                  const base = new Date(items[0].chart._baseTime).getTime();
-                  const diffMin = Math.max(0, Math.round((d.getTime() - base) / 60000));
-                  const h = Math.floor(diffMin / 60);
-                  const m = diffMin % 60;
-                  const dur = h > 0 ? `${h}h ${m}m` : `${m} min`;
-                  return `🕒 ${time12} (Runtime: ${dur})`;
-                }
-                return items[0].label;
+          scales: {
+            x: makeLinearXAxis(),
+            y: {
+              type: 'linear',
+              grace: '12%',
+              grid: { color: 'rgba(148, 163, 184, 0.11)', drawTicks: false },
+              border: { display: false },
+              ticks: {
+                padding: 6,
+                font: { family: "'IBM Plex Mono', monospace", size: 10.5 },
+                color: '#94a3b8'
+              },
+              title: {
+                display: true,
+                text: 'NTU',
+                color: '#94a3b8',
+                font: { size: 10.5, weight: '600' }
               }
             }
           }
+        }
+      });
+    }
+
+    // 2. Instantaneous Growth Velocity Chart (dN/dt)
+    const derivEl = document.getElementById('derivativeChartCanvas');
+    if (derivEl) {
+      const ctxDeriv = derivEl.getContext('2d');
+      const derivGradient = this.buildVerticalGradient(
+        ctxDeriv,
+        'rgba(129, 140, 248, 0.28)',
+        'rgba(129, 140, 248, 0.02)'
+      );
+
+      this.derivativeChart = new Chart(ctxDeriv, {
+        type: 'line',
+        data: {
+          datasets: [
+            {
+              label: 'Growth Rate dN/dt (NTU/hr)',
+              data: [],
+              borderColor: '#818cf8',
+              backgroundColor: derivGradient,
+              borderWidth: 2.3,
+              pointRadius: (ctx) => ((ctx.dataset?.data?.length || 0) <= 8 ? 3 : 0),
+              pointHoverRadius: 4.5,
+              fill: { target: 'origin', above: 'rgba(129, 140, 248, 0.22)', below: 'rgba(251, 113, 133, 0.22)' },
+              cubicInterpolationMode: 'monotone',
+              tension: 0.36
+            }
+          ]
         },
-        scales: {
-          x: {
-            grid: { color: 'rgba(255, 255, 255, 0.05)' },
-            ticks: {
-              color: '#9ca3af',
-              font: { size: 11, family: 'JetBrains Mono' },
-              maxTicksLimit: 12
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          animation: { duration: 360, easing: 'easeOutQuart' },
+          interaction: commonInteraction,
+          plugins: {
+            legend: { display: false },
+            tooltip: {
+              backgroundColor: 'rgba(8, 16, 26, 0.96)',
+              titleColor: '#f8fafc',
+              bodyColor: '#e2e8f0',
+              borderColor: 'rgba(129, 140, 248, 0.45)',
+              borderWidth: 1,
+              padding: 10,
+              cornerRadius: 8,
+              titleFont: { family: "'IBM Plex Mono', monospace", size: 11, weight: '600' },
+              callbacks: {
+                title: (items) => (items.length ? `Elapsed: ${this.formatElapsedDetailed(items[0].raw.x)}` : ''),
+                label: (ctx) => {
+                  const v = Number(ctx.parsed.y);
+                  const sign = v > 0 ? '+' : '';
+                  return `dN/dt: ${sign}${v.toFixed(1)} NTU/hr`;
+                }
+              }
             }
           },
-          yTemp: {
-            type: 'linear',
-            position: 'left',
-            grid: { color: 'rgba(255, 255, 255, 0.05)' },
-            ticks: { color: '#f97316' },
-            title: { display: true, text: 'Temp (°C)', color: '#f97316' },
-            suggestedMin: 25,
-            suggestedMax: 38
+          scales: {
+            x: makeLinearXAxis(),
+            y: {
+              type: 'linear',
+              grace: '15%',
+              grid: {
+                color: (ctx) => (ctx.tick && ctx.tick.value === 0 ? 'rgba(226, 232, 240, 0.34)' : 'rgba(148, 163, 184, 0.11)'),
+                lineWidth: (ctx) => (ctx.tick && ctx.tick.value === 0 ? 1.4 : 1),
+                drawTicks: false
+              },
+              border: { display: false },
+              ticks: {
+                padding: 6,
+                font: { family: "'IBM Plex Mono', monospace", size: 10.5 },
+                color: '#94a3b8'
+              },
+              title: {
+                display: true,
+                text: 'NTU / hr',
+                color: '#94a3b8',
+                font: { size: 10.5, weight: '600' }
+              }
+            }
+          }
+        }
+      });
+    }
+
+    // 3. Multi-Sensor Physiological Trajectory Chart
+    const envEl = document.getElementById('envChartCanvas');
+    if (envEl) {
+      const ctxEnv = envEl.getContext('2d');
+      this.envChart = new Chart(ctxEnv, {
+        type: 'line',
+        data: {
+          datasets: [
+            {
+              label: 'Temperature (°C)',
+              data: [],
+              borderColor: '#fb923c',
+              backgroundColor: 'rgba(251, 146, 60, 0.12)',
+              borderWidth: 2.2,
+              pointRadius: (ctx) => ((ctx.dataset?.data?.length || 0) <= 8 ? 3 : 0),
+              pointHoverRadius: 4.5,
+              fill: false,
+              cubicInterpolationMode: 'monotone',
+              tension: 0.35,
+              yAxisID: 'yTemp'
+            },
+            {
+              label: 'Culture pH',
+              data: [],
+              borderColor: '#818cf8',
+              backgroundColor: 'rgba(129, 140, 248, 0.12)',
+              borderWidth: 2.2,
+              pointRadius: (ctx) => ((ctx.dataset?.data?.length || 0) <= 8 ? 3 : 0),
+              pointHoverRadius: 4.5,
+              fill: false,
+              cubicInterpolationMode: 'monotone',
+              tension: 0.35,
+              yAxisID: 'yPH'
+            },
+            {
+              label: 'Headspace Gas (PPM)',
+              data: [],
+              borderColor: '#22d3ee',
+              backgroundColor: this.buildVerticalGradient(
+                ctxEnv,
+                'rgba(34, 211, 238, 0.22)',
+                'rgba(34, 211, 238, 0.01)'
+              ),
+              borderWidth: 2,
+              borderDash: [4, 3],
+              pointRadius: 0,
+              pointHoverRadius: 4.5,
+              fill: true,
+              cubicInterpolationMode: 'monotone',
+              tension: 0.35,
+              yAxisID: 'yGas'
+            }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          animation: { duration: 360, easing: 'easeOutQuart' },
+          interaction: commonInteraction,
+          plugins: {
+            legend: { display: false },
+            tooltip: {
+              backgroundColor: 'rgba(8, 16, 26, 0.96)',
+              titleColor: '#f8fafc',
+              bodyColor: '#e2e8f0',
+              borderColor: 'rgba(34, 211, 238, 0.45)',
+              borderWidth: 1,
+              padding: 10,
+              cornerRadius: 8,
+              titleFont: { family: "'IBM Plex Mono', monospace", size: 11, weight: '600' },
+              callbacks: {
+                title: (items) => {
+                  if (!items.length) return '';
+                  const pt = items[0].raw;
+                  const elapsed = `Elapsed: ${this.formatElapsedDetailed(pt.x)}`;
+                  return pt.clock ? `${elapsed}  (${pt.clock})` : elapsed;
+                },
+                label: (ctx) => {
+                  const label = ctx.dataset.label;
+                  const y = Number(ctx.parsed.y);
+                  if (label.includes('Gas')) return `Gas: ${Math.round(y)} PPM`;
+                  if (label.includes('pH')) return `pH: ${y.toFixed(2)}`;
+                  return `Temp: ${y.toFixed(1)} °C`;
+                }
+              }
+            }
           },
-          yPH: {
-            type: 'linear',
-            position: 'right',
-            grid: { drawOnChartArea: false },
-            ticks: { color: '#8b5cf6' },
-            title: { display: true, text: 'pH', color: '#8b5cf6' },
-            suggestedMin: 4.5,
-            suggestedMax: 7.5
-          },
-          yGas: {
-            type: 'linear',
-            position: 'right',
-            grid: { drawOnChartArea: false },
-            ticks: { color: '#06b6d4' },
-            title: { display: true, text: 'Gas (PPM)', color: '#06b6d4' },
-            suggestedMin: 350,
-            suggestedMax: 3200
+          scales: {
+            x: makeLinearXAxis(),
+            yTemp: {
+              type: 'linear',
+              position: 'left',
+              grace: '14%',
+              grid: { color: 'rgba(148, 163, 184, 0.11)', drawTicks: false },
+              border: { display: false },
+              ticks: {
+                padding: 6,
+                font: { family: "'IBM Plex Mono', monospace", size: 10.5 },
+                color: '#fb923c'
+              },
+              title: {
+                display: true,
+                text: 'Temp (°C)',
+                color: '#fb923c',
+                font: { size: 10.5, weight: '600' }
+              }
+            },
+            yPH: {
+              type: 'linear',
+              position: 'left',
+              display: false,
+              grace: '15%'
+            },
+            yGas: {
+              type: 'linear',
+              position: 'right',
+              grace: '14%',
+              grid: { drawOnChartArea: false },
+              border: { display: false },
+              ticks: {
+                padding: 6,
+                font: { family: "'IBM Plex Mono', monospace", size: 10.5 },
+                color: '#22d3ee'
+              },
+              title: {
+                display: true,
+                text: 'Gas (PPM)',
+                color: '#22d3ee',
+                font: { size: 10.5, weight: '600' }
+              }
+            }
+          }
+        }
+      });
+    }
+  },
+
+  setWindow(windowVal) {
+    this.currentWindow = String(windowVal || 'all');
+    if (this.lastHistory.length || this.lastPrediction) {
+      this.updateCharts(this.lastHistory, this.lastPrediction, this.lastBatch);
+    }
+  },
+
+  clearCharts() {
+    this.lastHistory = [];
+    this.lastPrediction = null;
+
+    if (this.growthChart) {
+      this.growthChart.data.datasets[0].data = [];
+      this.growthChart.data.datasets[1].data = [];
+      this.growthChart.options.scales.x.min = 0;
+      this.growthChart.options.scales.x.max = 15;
+      this.growthChart.update('none');
+    }
+    if (this.derivativeChart) {
+      this.derivativeChart.data.datasets[0].data = [];
+      this.derivativeChart.options.scales.x.min = 0;
+      this.derivativeChart.options.scales.x.max = 15;
+      this.derivativeChart.update('none');
+    }
+    if (this.envChart) {
+      this.envChart.data.datasets[0].data = [];
+      this.envChart.data.datasets[1].data = [];
+      this.envChart.data.datasets[2].data = [];
+      this.envChart.options.scales.x.min = 0;
+      this.envChart.options.scales.x.max = 15;
+      this.envChart.update('none');
+    }
+
+    const startEl = document.getElementById('chartStartTimeDisplay');
+    const endEl = document.getElementById('chartEndTimeDisplay');
+    const durEl = document.getElementById('chartDurationDisplay');
+    if (startEl) startEl.textContent = '0m';
+    if (endEl) endEl.textContent = '0m';
+    if (durEl) durEl.textContent = '0m';
+  },
+
+  updateCharts(historyData = [], predictionData = null, batchMeta = null) {
+    this.lastHistory = Array.isArray(historyData) ? historyData : [];
+    this.lastPrediction = predictionData;
+    this.lastBatch = batchMeta || predictionData?.active_batch || null;
+
+    if (!this.lastHistory.length) {
+      this.clearCharts();
+      return;
+    }
+
+    // Anchor t=0 to batchMeta.started_at whenever available, else first reading timestamp
+    const firstReadingMs = this.parseTimestampMs(this.lastHistory[0].created_at || this.lastHistory[0].timestamp);
+    const batchStartMs = this.parseTimestampMs(this.lastBatch?.started_at);
+    const anchorMs = !Number.isNaN(batchStartMs) ? batchStartMs : firstReadingMs;
+
+    const mappedPoints = this.lastHistory
+      .map((item) => {
+        const ms = this.parseTimestampMs(item.created_at || item.timestamp);
+        if (Number.isNaN(ms)) return null;
+        const elapsedMin = Math.max(0, (ms - anchorMs) / 60000);
+        return {
+          x: Number(elapsedMin.toFixed(3)),
+          ms,
+          clock: this.formatClockTooltip(ms),
+          turbidity: Number(item.turbidity ?? 0),
+          temperature: Number(item.temperature ?? 0),
+          ph: Number(item.ph ?? 0),
+          gas: Number(item.gas ?? 0)
+        };
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.x - b.x);
+
+    if (!mappedPoints.length) {
+      this.clearCharts();
+      return;
+    }
+
+    const latestElapsedMin = mappedPoints[mappedPoints.length - 1].x;
+
+    // Also include active clock progress or stopped duration so chart axis stays faithful
+    let reactionEndMin = latestElapsedMin;
+    if (this.lastBatch?.status === 'completed' && this.lastBatch?.stopped_at) {
+      const stopMs = this.parseTimestampMs(this.lastBatch.stopped_at);
+      if (!Number.isNaN(stopMs)) {
+        reactionEndMin = Math.max(reactionEndMin, (stopMs - anchorMs) / 60000);
+      }
+    } else if (this.lastBatch?.status === 'active' && !Number.isNaN(batchStartMs)) {
+      reactionEndMin = Math.max(reactionEndMin, (Date.now() - batchStartMs) / 60000);
+    }
+
+    const parsedWindow = this.currentWindow === 'all' ? null : Number(this.currentWindow);
+    const windowStartMin =
+      parsedWindow && Number.isFinite(parsedWindow) && parsedWindow > 0
+        ? Math.max(0, latestElapsedMin - parsedWindow)
+        : 0;
+
+    const visiblePoints = mappedPoints.filter((pt) => pt.x >= windowStartMin - 0.001);
+    const activePoints = visiblePoints.length ? visiblePoints : mappedPoints;
+
+    // Project curve (time_hr is anchored to t=0 at batch.started_at)
+    const rawProjection = predictionData?.predicted_projection || [];
+    const projSeries = rawProjection
+      .map((p) => ({
+        x: Number((Number(p.time_hr) * 60).toFixed(2)),
+        y: Number(p.predicted_turbidity ?? p.projected_turbidity ?? 0)
+      }))
+      .filter((p) => !Number.isNaN(p.x) && !Number.isNaN(p.y));
+
+    const maxProjX = projSeries.length ? projSeries[projSeries.length - 1].x : 0;
+    const xAxisMin = Number(windowStartMin.toFixed(2));
+    const growthMaxX =
+      this.currentWindow === 'all'
+        ? Math.max(latestElapsedMin * 1.05, maxProjX, 5)
+        : Math.max(latestElapsedMin * 1.02, windowStartMin + (parsedWindow || 5));
+
+    const rateMaxX = Math.max(latestElapsedMin * 1.04, windowStartMin + (parsedWindow || 5), 5);
+    const tickLimit = this.getXTickLimit();
+
+    // Update summary bar metadata: clean clock start/latest reference + elapsed total
+    const startEl = document.getElementById('chartStartTimeDisplay');
+    const endLabelEl = document.getElementById('chartEndLabel');
+    const endEl = document.getElementById('chartEndTimeDisplay');
+    const durEl = document.getElementById('chartDurationDisplay');
+
+    const latestReadingMs = mappedPoints[mappedPoints.length - 1].ms;
+    const formatCompactClock = (ms) =>
+      !ms || Number.isNaN(ms)
+        ? '--'
+        : new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: true });
+
+    if (startEl) startEl.textContent = formatCompactClock(anchorMs);
+    if (endLabelEl) endLabelEl.textContent = this.lastBatch?.status === 'completed' ? 'Stopped:' : 'Latest:';
+    if (endEl) {
+      const stopMs = this.parseTimestampMs(this.lastBatch?.stopped_at);
+      endEl.textContent =
+        this.lastBatch?.status === 'completed' && !Number.isNaN(stopMs)
+          ? formatCompactClock(stopMs)
+          : formatCompactClock(latestReadingMs);
+    }
+    if (durEl) {
+      durEl.textContent =
+        predictionData?.metrics?.batch_duration_formatted || this.formatElapsedDetailed(reactionEndMin);
+    }
+
+    // 1. Update Growth Chart (Adaptive bounds make small initial rises/falls vivid)
+    if (this.growthChart) {
+      const turbSeries = activePoints.map((p) => ({ x: p.x, y: p.turbidity, clock: p.clock }));
+      const filteredProj =
+        this.currentWindow === 'all'
+          ? projSeries
+          : projSeries.filter((p) => p.x >= xAxisMin && p.x <= growthMaxX + 5);
+
+      const allY = turbSeries.map((p) => p.y).concat(filteredProj.map((p) => p.y));
+      const minY = Math.min(...allY);
+      const maxY = Math.max(...allY);
+      const span = Math.max(maxY - minY, 24);
+      const pad = span * 0.14;
+
+      this.growthChart.data.datasets[0].data = turbSeries;
+      this.growthChart.data.datasets[1].data = filteredProj;
+      this.growthChart.options.scales.x.min = xAxisMin;
+      this.growthChart.options.scales.x.max = Number(growthMaxX.toFixed(2));
+      this.growthChart.options.scales.x.ticks.maxTicksLimit = tickLimit;
+      this.growthChart.options.scales.y.suggestedMin = Math.max(0, Math.floor(minY - pad));
+      this.growthChart.options.scales.y.suggestedMax = Math.ceil(maxY + pad);
+      this.growthChart.update();
+    }
+
+    // 2. Update Derivative Chart (dN/dt)
+    if (this.derivativeChart) {
+      let ratePoints = (predictionData?.growth_rate_series || [])
+        .map((r) => ({
+          x: Number((Number(r.time_hr) * 60).toFixed(2)),
+          y: Number(r.growth_rate_dndt ?? r.dN_dt ?? 0)
+        }))
+        .filter((r) => !Number.isNaN(r.x) && !Number.isNaN(r.y));
+
+      // Fallback client derivative when backend returns short sparse points or live window
+      if (!ratePoints.length && activePoints.length >= 2) {
+        for (let i = 1; i < activePoints.length; i++) {
+          const dtHr = (activePoints[i].x - activePoints[i - 1].x) / 60;
+          if (dtHr > 0) {
+            ratePoints.push({
+              x: Number(((activePoints[i].x + activePoints[i - 1].x) / 2).toFixed(2)),
+              y: Number(((activePoints[i].turbidity - activePoints[i - 1].turbidity) / dtHr).toFixed(1))
+            });
           }
         }
       }
-    });
-  },
 
-  // -------------------------------------------------------------
-  // UPDATE ALL CHARTS WITH FRESH DATA
-  // -------------------------------------------------------------
-  updateCharts(historyData, predictionData, batchMeta = null) {
-    if (!historyData || historyData.length === 0) return;
-
-    cachedHistoryData = historyData;
-    cachedPredictionData = predictionData;
-    cachedBatchMeta = batchMeta;
-
-    const filtered = this.filterDataByResolution(historyData, activeResolution);
-    this.renderChartsData(filtered, predictionData, batchMeta);
-  },
-
-  renderChartsData(filteredData, predictionData, batchMeta = null) {
-    if (!filteredData || filteredData.length === 0) return;
-
-    const firstPt = filteredData[0];
-    const lastPt = filteredData[filteredData.length - 1];
-
-    const baseTime = new Date(batchMeta?.started_at || firstPt.created_at).getTime();
-    const endTime = batchMeta?.stopped_at ? new Date(batchMeta.stopped_at).getTime() : new Date(lastPt.created_at).getTime();
-
-    // 1. Update the Chart Timeline Visual Header (Start, End, Total Runtime)
-    const startTimeEl = document.getElementById('chartStartTimeDisplay');
-    const endTimeEl = document.getElementById('chartEndTimeDisplay');
-    const durationEl = document.getElementById('chartDurationDisplay');
-    const endLabelEl = document.getElementById('chartEndLabel');
-
-    const startDate = new Date(baseTime);
-    const endDate = new Date(endTime);
-
-    if (startTimeEl) {
-      startTimeEl.innerText = startDate.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: true });
-    }
-    if (endTimeEl) {
-      endTimeEl.innerText = endDate.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: true });
-    }
-    if (endLabelEl) {
-      endLabelEl.innerText = batchMeta?.status === 'completed' ? '⏹ Stopped:' : '● Latest:';
-    }
-
-    // Format total runtime in both hours and minutes
-    const totalRuntimeMinutes = Math.max(0, Math.round((endTime - baseTime) / 60000));
-    const runH = Math.floor(totalRuntimeMinutes / 60);
-    const runM = totalRuntimeMinutes % 60;
-    const formattedRuntime = runH > 0 ? `${runH}h ${runM}m` : `${runM}m`;
-
-    if (durationEl) {
-      durationEl.innerText = formattedRuntime;
-    }
-
-    // 2. Adjust Canvas Width Dynamically for Smooth Horizontal Movement
-    // For high point density or 1m resolution, expand the canvas horizontally
-    const minWidth = Math.max(100, Math.min(2800, filteredData.length * 28));
-    const growthInner = document.getElementById('growthChartInnerCanvas');
-    const envInner = document.getElementById('envChartInnerCanvas');
-
-    if (growthInner) {
-      growthInner.style.minWidth = filteredData.length > 15 ? `${minWidth}px` : '100%';
-    }
-    if (envInner) {
-      envInner.style.minWidth = filteredData.length > 15 ? `${minWidth}px` : '100%';
-    }
-
-    // 3. Generate 12-Hour AM/PM Labels with Elapsed Runtime (Hours & Minutes)
-    const labels = filteredData.map(item => {
-      const d = new Date(item.created_at);
-      const time12 = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: true });
-      const elapsedMin = Math.max(0, Math.round((d.getTime() - baseTime) / 60000));
-      const h = Math.floor(elapsedMin / 60);
-      const m = elapsedMin % 60;
-      const elapsed = h > 0 ? `${h}h ${m}m` : `${m}m`;
-      return `${time12} (${elapsed})`;
-    });
-
-    const turbValues = filteredData.map(item => item.turbidity);
-    const tempValues = filteredData.map(item => item.temperature);
-    const phValues = filteredData.map(item => item.ph);
-    const gasValues = filteredData.map(item => item.gas || 400.0);
-
-    // 4. Update Growth Chart
-    if (growthChart) {
-      growthChart._filteredPoints = filteredData;
-      growthChart._baseTime = baseTime;
-      growthChart.data.labels = [...labels];
-      growthChart.data.datasets[0].data = [...turbValues];
-
-      // Append predictive projection
-      if (predictionData && predictionData.predicted_projection && predictionData.predicted_projection.length > 0) {
-        const proj = predictionData.predicted_projection;
-        const lastDate = new Date(lastPt.created_at);
-
-        const projLabels = proj.map(p => {
-          const futureDate = new Date(baseTime + p.time_hr * 3600000);
-          const t12 = futureDate.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: true });
-          const mTotal = Math.round(p.time_hr * 60);
-          const h = Math.floor(mTotal / 60);
-          const m = mTotal % 60;
-          return `${t12} (${h}h ${m}m proj)`;
-        });
-
-        const projData = new Array(labels.length - 1).fill(null);
-        projData.push(turbValues[turbValues.length - 1]);
-        proj.forEach(p => projData.push(p.predicted_turbidity));
-
-        const allLabels = [...labels, ...projLabels.slice(1)];
-        growthChart.data.labels = allLabels;
-        growthChart.data.datasets[1].data = projData;
-      } else {
-        growthChart.data.datasets[1].data = [];
+      if (this.currentWindow !== 'all') {
+        ratePoints = ratePoints.filter((r) => r.x >= xAxisMin);
       }
 
-      growthChart.update('none');
+      this.derivativeChart.data.datasets[0].data = ratePoints;
+      this.derivativeChart.options.scales.x.min = xAxisMin;
+      this.derivativeChart.options.scales.x.max = Number(rateMaxX.toFixed(2));
+      this.derivativeChart.options.scales.x.ticks.maxTicksLimit = tickLimit;
+      this.derivativeChart.update();
     }
 
-    // 5. Update Derivative Chart
-    if (derivativeChart && predictionData && predictionData.growth_rate_series) {
-      const dSeries = predictionData.growth_rate_series;
-      derivativeChart.data.labels = dSeries.map(s => {
-        const d = new Date(baseTime + s.time_hr * 3600000);
-        return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: true });
-      });
-      derivativeChart.data.datasets[0].data = dSeries.map(s => s.growth_rate_dndt);
-      derivativeChart.update('none');
-    }
+    // 3. Update Physiological Sensor Chart (Temp, pH, Gas)
+    if (this.envChart) {
+      const tempSeries = activePoints.map((p) => ({ x: p.x, y: p.temperature, clock: p.clock }));
+      const phSeries = activePoints.map((p) => ({ x: p.x, y: p.ph, clock: p.clock }));
+      const gasSeries = activePoints.map((p) => ({ x: p.x, y: p.gas, clock: p.clock }));
 
-    // 6. Update Environmental Chart
-    if (envChart) {
-      envChart._filteredPoints = filteredData;
-      envChart._baseTime = baseTime;
-      envChart.data.labels = labels;
-      envChart.data.datasets[0].data = tempValues;
-      envChart.data.datasets[1].data = phValues;
-      if (envChart.data.datasets[2]) {
-        envChart.data.datasets[2].data = gasValues;
-      }
-      envChart.update('none');
+      const temps = tempSeries.map((p) => p.y);
+      const tMin = Math.min(...temps);
+      const tMax = Math.max(...temps);
+      const tPad = Math.max((tMax - tMin) * 0.25, 1.2);
+
+      const phs = phSeries.map((p) => p.y);
+      const phMin = Math.min(...phs);
+      const phMax = Math.max(...phs);
+      const phPad = Math.max((phMax - phMin) * 0.25, 0.35);
+
+      const gases = gasSeries.map((p) => p.y);
+      const gMin = Math.min(...gases);
+      const gMax = Math.max(...gases);
+      const gPad = Math.max((gMax - gMin) * 0.16, 40);
+
+      this.envChart.data.datasets[0].data = tempSeries;
+      this.envChart.data.datasets[1].data = phSeries;
+      this.envChart.data.datasets[2].data = gasSeries;
+
+      this.envChart.options.scales.x.min = xAxisMin;
+      this.envChart.options.scales.x.max = Number(rateMaxX.toFixed(2));
+      this.envChart.options.scales.x.ticks.maxTicksLimit = tickLimit;
+
+      this.envChart.options.scales.yTemp.suggestedMin = Number((tMin - tPad).toFixed(1));
+      this.envChart.options.scales.yTemp.suggestedMax = Number((tMax + tPad).toFixed(1));
+      this.envChart.options.scales.yPH.suggestedMin = Number(Math.max(0, phMin - phPad).toFixed(2));
+      this.envChart.options.scales.yPH.suggestedMax = Number(Math.min(14, phMax + phPad).toFixed(2));
+      this.envChart.options.scales.yGas.suggestedMin = Math.max(0, Math.floor(gMin - gPad));
+      this.envChart.options.scales.yGas.suggestedMax = Math.ceil(gMax + gPad);
+
+      this.envChart.update();
     }
   }
 };
