@@ -15,12 +15,6 @@ function resolveApiBase() {
   if (typeof window !== 'undefined' && window.__API_URL__) {
     return String(window.__API_URL__).trim().replace(/\/+$/, '');
   }
-  if (typeof localStorage !== 'undefined') {
-    const saved = localStorage.getItem('BIOPROCESS_API_BASE');
-    if (saved && saved.trim()) {
-      return saved.trim().replace(/\/+$/, '');
-    }
-  }
   if (typeof window !== 'undefined' && window.location) {
     const host = window.location.hostname;
     if (host === 'localhost' || host === '127.0.0.1') {
@@ -424,51 +418,24 @@ const Api = {
     }
   },
 
-  setBackendUrl(url) {
-    if (url && url.trim()) {
-      const cleanUrl = url.trim().replace(/\/+$/, '');
-      localStorage.setItem('BIOPROCESS_API_BASE', cleanUrl);
-    } else {
-      localStorage.removeItem('BIOPROCESS_API_BASE');
-    }
+  setBackendUrl() {
+    // Settings are locked to pre-configured cloud/backend endpoints.
   },
 
   getBackendUrl() {
-    if (typeof localStorage !== 'undefined') {
-      const saved = localStorage.getItem('BIOPROCESS_API_BASE');
-      if (saved && saved.trim()) return saved.trim().replace(/\/+$/, '');
-    }
     return resolveApiBase();
   },
 
   getCloudConfig() {
-    const storageAvailable = typeof localStorage !== 'undefined';
     return {
-      supabaseUrl: (storageAvailable && localStorage.getItem('BIOPROCESS_SUPABASE_URL')) || DEFAULT_CLOUD_CONFIG.supabaseUrl,
-      supabaseAnonKey: (storageAvailable && localStorage.getItem('BIOPROCESS_SUPABASE_KEY')) || DEFAULT_CLOUD_CONFIG.supabaseAnonKey,
-      supabaseTable: (storageAvailable && localStorage.getItem('BIOPROCESS_SUPABASE_TABLE')) || DEFAULT_CLOUD_CONFIG.supabaseTable,
-      backendUrl: this.getBackendUrl()
+      supabaseUrl: DEFAULT_CLOUD_CONFIG.supabaseUrl,
+      supabaseAnonKey: DEFAULT_CLOUD_CONFIG.supabaseAnonKey,
+      supabaseTable: DEFAULT_CLOUD_CONFIG.supabaseTable,
+      backendUrl: resolveApiBase()
     };
   },
 
-  saveCloudSettings({ supabaseUrl, supabaseAnonKey, supabaseTable, backendUrl }) {
-    if (typeof localStorage !== 'undefined') {
-      if (supabaseUrl && supabaseUrl.trim()) {
-        localStorage.setItem('BIOPROCESS_SUPABASE_URL', supabaseUrl.trim().replace(/\/+$/, ''));
-      } else {
-        localStorage.removeItem('BIOPROCESS_SUPABASE_URL');
-      }
-      if (supabaseAnonKey && supabaseAnonKey.trim()) {
-        localStorage.setItem('BIOPROCESS_SUPABASE_KEY', supabaseAnonKey.trim());
-      } else {
-        localStorage.removeItem('BIOPROCESS_SUPABASE_KEY');
-      }
-      if (supabaseTable && supabaseTable.trim()) {
-        localStorage.setItem('BIOPROCESS_SUPABASE_TABLE', supabaseTable.trim());
-      } else {
-        localStorage.removeItem('BIOPROCESS_SUPABASE_TABLE');
-      }
-    }
-    this.setBackendUrl(backendUrl);
+  saveCloudSettings() {
+    // Read-only locked configuration across devices.
   }
 };

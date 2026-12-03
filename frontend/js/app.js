@@ -196,29 +196,20 @@ function setupEventListeners() {
     });
   }
 
-  // 3. Backend Quick-Connect Banner (Visible only in offline preview)
+  // 3. Backend Reconnect Action (Banner hidden automatically when connected)
   const quickConnectBtn = document.getElementById('quickConnectBackendBtn');
   const quickUrlInput = document.getElementById('quickBackendUrlInput');
   const handleQuickConnect = async () => {
-    const val = quickUrlInput ? quickUrlInput.value.trim() : '';
-    Api.setBackendUrl(val);
     syncSavedBackendInputs();
     await refreshDashboard();
     if (!Api.isOffline) {
-      showToast('Connected to live Flask backend.', 'success');
+      showToast('Connected to live backend server.', 'success');
     } else {
-      showToast('Backend server still unreachable at that URL.', 'warning');
+      showToast('Backend server is waking up or unreachable. Try again shortly.', 'warning');
     }
   };
   if (quickConnectBtn) quickConnectBtn.addEventListener('click', handleQuickConnect);
-  if (quickUrlInput) {
-    quickUrlInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        handleQuickConnect();
-      }
-    });
-  }
+  if (quickUrlInput) quickUrlInput.readOnly = true;
 
   // 4. Simulation Phase Presets
   document.querySelectorAll('.phase-preset-btn').forEach((btn) => {
@@ -394,59 +385,33 @@ function setupEventListeners() {
     });
   }
 
-  // 9. Supabase & Backend Settings Modal
+  // 9. Supabase & Backend Settings Modal (Read-only Locked View + Live Status Check)
   const openModalBtn = document.getElementById('openSettingsBtn');
   const closeModalBtn = document.getElementById('closeModalBtn');
   const settingsModal = document.getElementById('settingsModal');
   const saveConfigBtn = document.getElementById('saveConfigBtn');
 
-  openModalBtn?.addEventListener('click', () => {
+  openModalBtn?.addEventListener('click', async () => {
     syncSavedBackendInputs();
-    const statusDiv = document.getElementById('configTestStatus');
-    if (statusDiv) statusDiv.innerHTML = '';
     settingsModal?.classList.remove('hidden');
+    const statusDiv = document.getElementById('configTestStatus');
+    if (statusDiv) statusDiv.innerHTML = '<span class="text-cyan-400">Checking live connection...</span>';
+    const st = await Api.getStatus();
+    if (statusDiv) {
+      if (!Api.isOffline && st?.is_supabase_configured) {
+        statusDiv.innerHTML = `<span class="text-emerald-400">${escapeHtml(st?.supabase?.message || 'Connected to Supabase & Render Backend.')}</span>`;
+      } else if (!Api.isOffline) {
+        statusDiv.innerHTML = '<span class="text-amber-400">Backend reachable, awaiting Supabase link.</span>';
+      } else {
+        statusDiv.innerHTML = '<span class="text-amber-400">Backend currently offline / waking up.</span>';
+      }
+    }
   });
   closeModalBtn?.addEventListener('click', () => settingsModal?.classList.add('hidden'));
 
   if (saveConfigBtn) {
-    saveConfigBtn.addEventListener('click', async () => {
-      const cfgDefaults = Api.getCloudConfig();
-      const url = document.getElementById('supabaseUrlInput')?.value.trim() || cfgDefaults.supabaseUrl;
-      const key = document.getElementById('supabaseKeyInput')?.value.trim() || cfgDefaults.supabaseAnonKey;
-      const table = document.getElementById('supabaseTableInput')?.value.trim() || cfgDefaults.supabaseTable;
-      const backendUrl = document.getElementById('backendApiUrlInput')?.value.trim() || '';
-      const statusDiv = document.getElementById('configTestStatus');
-
-      Api.saveCloudSettings({
-        supabaseUrl: url,
-        supabaseAnonKey: key,
-        supabaseTable: table,
-        backendUrl
-      });
-      syncSavedBackendInputs();
-
-      if (statusDiv) statusDiv.innerHTML = '<span class="text-cyan-400">Verifying server connection...</span>';
-
-      if (url && key) {
-        const res = await Api.saveSupabaseConfig(url, key, table);
-        if (res.success) {
-          if (statusDiv) statusDiv.innerHTML = `<span class="text-emerald-400">${escapeHtml(res.message)}</span>`;
-          setTimeout(() => {
-            settingsModal?.classList.add('hidden');
-            refreshDashboard();
-          }, 1000);
-        } else if (statusDiv) {
-          statusDiv.innerHTML = `<span class="text-rose-400">${escapeHtml(res.error || 'Configuration failed')}</span>`;
-        }
-      } else {
-        await refreshDashboard();
-        if (!Api.isOffline) {
-          if (statusDiv) statusDiv.innerHTML = '<span class="text-emerald-400">Backend endpoint connected.</span>';
-          setTimeout(() => settingsModal?.classList.add('hidden'), 900);
-        } else if (statusDiv) {
-          statusDiv.innerHTML = '<span class="text-amber-400">Saved URL, but backend did not respond yet.</span>';
-        }
-      }
+    saveConfigBtn.addEventListener('click', () => {
+      settingsModal?.classList.add('hidden');
     });
   }
 
