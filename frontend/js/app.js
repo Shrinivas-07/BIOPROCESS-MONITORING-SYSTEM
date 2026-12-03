@@ -152,11 +152,18 @@ document.addEventListener('DOMContentLoaded', async () => {
 });
 
 function syncSavedBackendInputs() {
-  const savedUrl = Api.getBackendUrl();
+  const cfg = Api.getCloudConfig();
   const quickInput = document.getElementById('quickBackendUrlInput');
-  const modalInput = document.getElementById('backendApiUrlInput');
-  if (quickInput && savedUrl) quickInput.value = savedUrl;
-  if (modalInput && savedUrl) modalInput.value = savedUrl;
+  const modalBackendInput = document.getElementById('backendApiUrlInput');
+  const supaUrlInput = document.getElementById('supabaseUrlInput');
+  const supaKeyInput = document.getElementById('supabaseKeyInput');
+  const supaTableInput = document.getElementById('supabaseTableInput');
+
+  if (quickInput) quickInput.value = cfg.backendUrl;
+  if (modalBackendInput) modalBackendInput.value = cfg.backendUrl;
+  if (supaUrlInput) supaUrlInput.value = cfg.supabaseUrl;
+  if (supaKeyInput) supaKeyInput.value = cfg.supabaseAnonKey;
+  if (supaTableInput) supaTableInput.value = cfg.supabaseTable;
 }
 
 function setupEventListeners() {
@@ -403,13 +410,19 @@ function setupEventListeners() {
 
   if (saveConfigBtn) {
     saveConfigBtn.addEventListener('click', async () => {
-      const url = document.getElementById('supabaseUrlInput')?.value.trim() || '';
-      const key = document.getElementById('supabaseKeyInput')?.value.trim() || '';
-      const table = document.getElementById('supabaseTableInput')?.value.trim() || 'bioprocess_readings';
+      const cfgDefaults = Api.getCloudConfig();
+      const url = document.getElementById('supabaseUrlInput')?.value.trim() || cfgDefaults.supabaseUrl;
+      const key = document.getElementById('supabaseKeyInput')?.value.trim() || cfgDefaults.supabaseAnonKey;
+      const table = document.getElementById('supabaseTableInput')?.value.trim() || cfgDefaults.supabaseTable;
       const backendUrl = document.getElementById('backendApiUrlInput')?.value.trim() || '';
       const statusDiv = document.getElementById('configTestStatus');
 
-      Api.setBackendUrl(backendUrl);
+      Api.saveCloudSettings({
+        supabaseUrl: url,
+        supabaseAnonKey: key,
+        supabaseTable: table,
+        backendUrl
+      });
       syncSavedBackendInputs();
 
       if (statusDiv) statusDiv.innerHTML = '<span class="text-cyan-400">Verifying server connection...</span>';
@@ -725,7 +738,11 @@ function updateMetricCards(pred, batch = null) {
   const turbPeak = document.getElementById('metricTurbidityPeak');
   if (reading && reading.turbidity !== undefined && reading.turbidity !== null) {
     if (turbVal) turbVal.textContent = `${reading.turbidity} NTU`;
-    if (turbPeak) turbPeak.textContent = `Peak: ${metrics.peak_turbidity ?? reading.turbidity} NTU`;
+    if (turbPeak) {
+      turbPeak.textContent = Number(reading.turbidity) === 0
+        ? 'Not connected (0)'
+        : `Peak: ${metrics.peak_turbidity ?? reading.turbidity} NTU`;
+    }
   } else {
     if (turbVal) turbVal.textContent = '-- NTU';
     if (turbPeak) turbPeak.textContent = 'Awaiting reading';
@@ -737,7 +754,9 @@ function updateMetricCards(pred, batch = null) {
   if (reading && reading.temperature !== undefined && reading.temperature !== null) {
     if (tempVal) tempVal.textContent = `${reading.temperature} °C`;
     if (tempStatus) {
-      if (reading.temperature >= 28.0 && reading.temperature <= 36.0) {
+      if (Number(reading.temperature) <= 0) {
+        tempStatus.innerHTML = '<span class="text-rose-400">Sensor fault / disconnected (0 °C)</span>';
+      } else if (reading.temperature >= 28.0 && reading.temperature <= 36.0) {
         tempStatus.innerHTML = '<span class="text-emerald-400">Optimal (28-36 °C)</span>';
       } else {
         tempStatus.innerHTML = '<span class="text-amber-400">Out of Optimal Range</span>';
@@ -754,8 +773,12 @@ function updateMetricCards(pred, batch = null) {
   if (reading && reading.ph !== undefined && reading.ph !== null) {
     if (phVal) phVal.textContent = `${Number(reading.ph).toFixed(2)}`;
     if (phDelta) {
-      const delta = (Number(reading.ph) - 7.0).toFixed(2);
-      phDelta.textContent = `Shift: ${Number(delta) > 0 ? '+' : ''}${delta} vs 7.0`;
+      if (Number(reading.ph) === 0) {
+        phDelta.textContent = 'Not connected (0)';
+      } else {
+        const delta = (Number(reading.ph) - 7.0).toFixed(2);
+        phDelta.textContent = `Shift: ${Number(delta) > 0 ? '+' : ''}${delta} vs 7.0`;
+      }
     }
   } else {
     if (phVal) phVal.textContent = '--';
@@ -767,7 +790,11 @@ function updateMetricCards(pred, batch = null) {
   const gasPeak = document.getElementById('metricGasPeak');
   if (reading && reading.gas !== undefined && reading.gas !== null) {
     if (gasVal) gasVal.textContent = `${reading.gas} PPM`;
-    if (gasPeak) gasPeak.textContent = `Peak: ${metrics.peak_gas ?? reading.gas} PPM`;
+    if (gasPeak) {
+      gasPeak.textContent = Number(reading.gas) === 0
+        ? 'Not connected (0)'
+        : `Peak: ${metrics.peak_gas ?? reading.gas} PPM`;
+    }
   } else {
     if (gasVal) gasVal.textContent = '-- PPM';
     if (gasPeak) gasPeak.textContent = 'Headspace CO2 idle';

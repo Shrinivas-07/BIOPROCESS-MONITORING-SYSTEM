@@ -259,12 +259,14 @@ class GrowthEngine:
 
         # Environmental checks
         env_alerts = []
-        if current_temp < 25.0:
+        if current_temp <= 0.0:
+            env_alerts.append({"type": "info", "message": "Temperature sensor offline or reading 0.0°C — verify DS18B20 connection on GPIO 4."})
+        elif current_temp < 25.0:
             env_alerts.append({"type": "warning", "message": f"Temperature ({current_temp:.1f}°C) is below typical optimal bioprocess range (30-37°C)."})
         elif current_temp > 40.0:
             env_alerts.append({"type": "danger", "message": f"Temperature ({current_temp:.1f}°C) is dangerously high. Risk of thermal cell death."})
 
-        if current_ph < 4.8:
+        if 0.0 < current_ph < 4.8:
             env_alerts.append({"type": "info", "message": f"Significant acidification detected (pH {current_ph:.2f}). Indicates vigorous organic acid metabolic secretion."})
 
         if current_gas > 2500.0:
