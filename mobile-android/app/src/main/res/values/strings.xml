@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">BioprocessStudio</string>
+    <string name="app_name">Bioprocess Studio</string>
+    <string name="launcher_name">Bioprocess\nStudio</string>
     <string name="brand_title">Bioprocess.Studio</string>
     <string name="brand_subtitle">AICTE IDEA Lab · Live Biotech Telemetry</string>
     <string name="offline_title">No Internet Connection</string>
