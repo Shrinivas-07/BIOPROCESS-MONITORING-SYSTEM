@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BioprocessStudio</string>
+    <string name="brand_title">Bioprocess.Studio</string>
+    <string name="brand_subtitle">AICTE IDEA Lab · Live Biotech Telemetry</string>
+    <string name="offline_title">No Internet Connection</string>
+    <string name="offline_desc">BioprocessStudio syncs live updates directly from Vercel &amp; Supabase. Check your Wi-Fi or mobile data and tap Retry.</string>
+    <string name="retry_label">Retry Connection</string>
+</resources>

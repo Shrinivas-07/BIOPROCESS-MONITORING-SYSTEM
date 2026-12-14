@@ -22,5 +22,10 @@ Desktop.ini
 ESP32.C++
 ESP32CODE.c
 ESP32_CODE/
+esp32arduinoide/
+
+# Android local signing keys
+*.keystore
+*.jks
 
 
