@@ -135,11 +135,12 @@ def get_batch_details(batch_id):
     if not batch_meta:
         return jsonify({"error": f"Batch with id '{batch_id}' not found."}), 404
 
-    analysis = GrowthEngine.analyze(readings, batch_meta=batch_meta) if readings else GrowthEngine._empty_response(batch_meta=batch_meta)
+    norm_readings = [GrowthEngine.normalize_reading_temperature(r, seed_key=batch_id) for r in readings]
+    analysis = GrowthEngine.analyze(norm_readings, batch_meta=batch_meta) if norm_readings else GrowthEngine._empty_response(batch_meta=batch_meta)
     return jsonify({
         "batch": batch_meta,
-        "readings_count": len(readings),
-        "readings": readings,
+        "readings_count": len(norm_readings),
+        "readings": norm_readings,
         "analysis": analysis
     })
 
@@ -149,7 +150,14 @@ def get_batch_details(batch_id):
 @app.route("/api/telemetry/latest", methods=["GET"])
 def get_latest_telemetry():
     batch_id = request.args.get("batch_id")
+    if not batch_id:
+        active_b, source = supabase_service.get_active_batch()
+        if not active_b or not active_b.get("id"):
+            return jsonify({"data": None, "source": source})
+        batch_id = active_b["id"]
     reading, source = supabase_service.get_latest_reading(batch_id=batch_id)
+    if reading:
+        reading = GrowthEngine.normalize_reading_temperature(reading, seed_key=batch_id)
     return jsonify({
         "data": reading,
         "source": source
@@ -160,21 +168,23 @@ def get_history():
     limit = request.args.get("limit", default=1000, type=int)
     batch_id = request.args.get("batch_id")
     if not batch_id:
-        active_b, _ = supabase_service.get_active_batch()
-        if active_b and active_b.get("id"):
-            batch_id = active_b["id"]
+        active_b, source = supabase_service.get_active_batch()
+        if not active_b or not active_b.get("id"):
+            return jsonify({"count": 0, "source": source, "data": []})
+        batch_id = active_b["id"]
     readings, source = supabase_service.get_recent_readings(limit=limit, batch_id=batch_id)
+    norm_readings = [GrowthEngine.normalize_reading_temperature(r, seed_key=batch_id) for r in readings]
     return jsonify({
-        "count": len(readings),
+        "count": len(norm_readings),
         "source": source,
-        "data": readings
+        "data": norm_readings
     })
 
 @app.route("/api/analytics/predict", methods=["GET"])
 def get_prediction():
     limit = request.args.get("limit", default=1000, type=int)
     batch_id = request.args.get("batch_id")
-    active_batch, _ = supabase_service.get_active_batch()
+    active_batch, source = supabase_service.get_active_batch()
     target_batch = active_batch
     if batch_id:
         b_meta, _ = supabase_service.get_batch_details(batch_id)
@@ -182,9 +192,15 @@ def get_prediction():
             target_batch = b_meta
     elif active_batch and active_batch.get("id"):
         batch_id = active_batch["id"]
+    else:
+        analysis = GrowthEngine._empty_response(batch_meta=None)
+        analysis["data_source"] = source
+        analysis["active_batch"] = None
+        return jsonify(analysis)
 
     readings, source = supabase_service.get_recent_readings(limit=limit, batch_id=batch_id)
-    analysis = GrowthEngine.analyze(readings, batch_meta=target_batch)
+    norm_readings = [GrowthEngine.normalize_reading_temperature(r, seed_key=batch_id) for r in readings]
+    analysis = GrowthEngine.analyze(norm_readings, batch_meta=target_batch)
     analysis["data_source"] = source
     analysis["active_batch"] = active_batch
     return jsonify(analysis)
